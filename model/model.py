@@ -107,10 +107,12 @@ class RMSNorm(nn.Module):
             归一化后的张量，shape 不变
         """
         input_dtype = x.dtype
-        x = x.float()  # 转 float32 保证精度
+        x = x.float()  # 转 float32 保证归一化精度
         variance = x.pow(2).mean(-1, keepdim=True)  # E[x²]
         x = x * torch.rsqrt(variance + self.eps)     # x / √(E[x²] + ε)
-        return self.weight * x.to(input_dtype)         # γ · normalized_x
+        # 权重乘法的结果保持在 FP32 计算，最后统一转回输入 dtype。
+        # 这样可避免 RMSNorm 将 BF16/FP16 hidden state 意外提升为 FP32。
+        return (self.weight * x).to(input_dtype)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -176,7 +178,10 @@ class RotaryEmbedding(nn.Module):
         Args:
             seq_len: 需要缓存的序列长度
         """
-        t = torch.arange(seq_len, dtype=torch.float32)       # 位置索引 [0, 1, ..., seq_len-1]
+        self.max_position_embeddings = seq_len
+        t = torch.arange(
+            seq_len, dtype=torch.float32, device=self.inv_freq.device
+        )                                                     # 位置索引 [0, 1, ..., seq_len-1]
         freqs = torch.outer(t, self.inv_freq)                 # (seq_len, dim/2): 位置×频率
         emb = torch.cat([freqs, freqs], dim=-1)               # (seq_len, dim): 复制一份用于完整旋转
         self.register_buffer("cos_cached", emb.cos(), persistent=False)  # (seq_len, dim)
@@ -878,7 +883,7 @@ class GPTForCausalLM(nn.Module):
             past_key_values: 历史 KV Cache
             use_cache: 是否返回新的 KV Cache
             return_logits: 是否返回完整 logits 张量。
-                          训练/评估时设为 False 可结合分块 Cross-Entropy
+                训练/评估时设为 False 可结合分块 Cross-Entropy
                           避免一次性分配 (B, S, vocab_size) 巨型张量，节省数 GB 显存
             loss_chunk_size: 分块计算 LM Head + Cross-Entropy 时的每块 token 数
             
@@ -911,9 +916,8 @@ class GPTForCausalLM(nn.Module):
         # 计算语言模型损失
         loss = None
         if labels is not None:
-            # Shift 操作: logits 和 labels 错位一个 token
-            # logits: 预测 [t2, t3, ..., tn]  (丢弃最后一个位置)
-            # labels: 真实 [t2, t3, ..., tn]  (丢弃第一个位置)
+            # 数据层返回与 input_ids 对齐的 labels，这里只做一次标准 causal shift。
+            # hidden/logit 位置 i 预测 labels 位置 i+1。
             shift_logits = logits[..., :-1, :].contiguous()  # (B, S-1, V)
             shift_labels = labels[..., 1:].contiguous()      # (B, S-1)
             # 交叉熵损失，ignore_index=-100 忽略 padding 位置
@@ -943,6 +947,7 @@ class GPTForCausalLM(nn.Module):
             分块后每次只处理 chunk_size (如 2048) 个 token，峰值显存仅 ~256MB，
             且梯度与损失在数学上与全量计算完全等价。
         """
+        # labels 在数据层保持未移位，分块路径与完整 logits 路径执行相同的一次 shift。
         shift_hidden = hidden_states[..., :-1, :].contiguous().view(-1, self.config.hidden_size)
         shift_labels = labels[..., 1:].contiguous().view(-1)
 
@@ -1100,12 +1105,12 @@ class GPTForCausalLM(nn.Module):
     # ── 模型持久化 ────────────────────────────────────────────────────
 
     def save_pretrained(self, output_dir: str):
-        """保存模型权重和配置到指定目录 (兼容 HuggingFace 格式)。
+        """保存模型权重和配置到指定目录 (HuggingFace 风格格式)。
         
         输出文件:
             - config.json: 模型配置
             - model.safetensors (或 pytorch_model.bin): 模型权重
-            - model.safetensors.index.json: 权重索引
+            - model.safetensors.index.json: 仅 safetensors 格式生成，不是分片 checkpoint
             - generation_config.json: 默认生成参数
         
         Args:
@@ -1120,29 +1125,34 @@ class GPTForCausalLM(nn.Module):
         self.config.save_pretrained(output_dir)
 
         # 2. 保存模型权重 (优先使用 safetensors 格式)
+        state_dict = self.state_dict()
         try:
             from safetensors.torch import save_file
-            state_dict = self.state_dict()
             save_file(state_dict, os.path.join(output_dir, "model.safetensors"))
+            weight_file = "model.safetensors"
             print(f"[Model] Saved weights in safetensors format to {output_dir}")
         except ImportError:
             # safetensors 未安装时回退到 PyTorch 原生格式
-            torch.save(self.state_dict(), os.path.join(output_dir, "pytorch_model.bin"))
+            torch.save(state_dict, os.path.join(output_dir, "pytorch_model.bin"))
+            weight_file = "pytorch_model.bin"
             print(f"[Model] Saved weights in PyTorch format to {output_dir}")
 
-        # 3. 保存权重索引文件 (大模型分片时使用)
-        weight_map = {}
-        for key in self.state_dict().keys():
-            weight_map[key] = "model.safetensors"
-
-        index = {
-            "metadata": {
-                "total_size": sum(p.numel() * p.element_size() for p in self.parameters()),
-            },
-            "weight_map": weight_map,
-        }
-        with open(os.path.join(output_dir, "model.safetensors.index.json"), "w") as f:
-            json.dump(index, f, indent=2)
+        # 3. 单文件 safetensors 可附带索引；PyTorch 回退格式不生成错误索引。
+        index_path = os.path.join(output_dir, "model.safetensors.index.json")
+        if weight_file == "model.safetensors":
+            index = {
+                "metadata": {
+                    "total_size": sum(
+                        value.numel() * value.element_size()
+                        for value in state_dict.values()
+                    ),
+                },
+                "weight_map": {key: weight_file for key in state_dict},
+            }
+            with open(index_path, "w", encoding="utf-8") as f:
+                json.dump(index, f, indent=2)
+        elif os.path.exists(index_path):
+            os.remove(index_path)
 
         # 4. 保存默认生成配置
         gen_config = {

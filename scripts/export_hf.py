@@ -1,13 +1,14 @@
 """
 HuggingFace 格式导出脚本
 ==========================
-将训练好的 GPT 模型转换为完全兼容 HuggingFace transformers 的格式。
+将训练好的 GPT 模型导出为 HuggingFace 风格的目录与权重格式。
+tokenizer 通常可由 transformers 加载；模型类仍是项目自定义实现，不能保证
+AutoModelForCausalLM.from_pretrained() 可直接加载。
 
 输出产物:
   ├── config.json
   ├── generation_config.json
-  ├── model.safetensors
-  ├── model.safetensors.index.json
+  ├── model.safetensors 或 pytorch_model.bin
   ├── tokenizer.json
   ├── tokenizer_config.json
   ├── special_tokens_map.json
@@ -17,7 +18,7 @@ Usage:
     python scripts/export_hf.py \\
         --model_path output/final_model \\
         --output_dir output/hf_model \\
-        --model_name "GPT-1.3B"
+        --model_name "GPT-1.1B"
 """
 
 import argparse
@@ -39,7 +40,7 @@ def export_to_huggingface(
     output_dir: str,
     model_name: str = "GPT",
 ):
-    """导出为 HuggingFace 兼容格式。
+    """导出为 HuggingFace 风格格式。
     
     Args:
         model_path: 训练好的模型目录路径
@@ -57,7 +58,6 @@ def export_to_huggingface(
         "architectures": ["GPTForCausalLM"],
         "model_type": "gpt",
         "torch_dtype": "bfloat16",
-        "transformers_version": "4.40.0",
         "vocab_size": config.vocab_size,
         "hidden_size": config.hidden_size,
         "intermediate_size": config.intermediate_size,
@@ -79,7 +79,8 @@ def export_to_huggingface(
         json.dump(hf_config, f, indent=2)
     print("  ✓ config.json")
 
-    # 2. model.safetensors
+    # 2. model.safetensors (safetensors 不可用时回退到 pytorch_model.bin)
+    index_path = os.path.join(output_dir, "model.safetensors.index.json")
     try:
         from safetensors.torch import save_file
         state_dict = model.state_dict()
@@ -94,6 +95,8 @@ def export_to_huggingface(
         print("  ✓ model.safetensors.index.json")
     except ImportError:
         torch.save(model.state_dict(), os.path.join(output_dir, "pytorch_model.bin"))
+        if os.path.exists(index_path):
+            os.remove(index_path)
         print("  ✓ pytorch_model.bin (safetensors not available)")
 
     # 3. generation_config.json
@@ -108,7 +111,6 @@ def export_to_huggingface(
         "top_p": 0.9,
         "max_new_tokens": 512,
         "repetition_penalty": 1.1,
-        "transformers_version": "4.40.0",
     }
     with open(os.path.join(output_dir, "generation_config.json"), "w") as f:
         json.dump(gen_config, f, indent=2)
@@ -127,7 +129,6 @@ def export_to_huggingface(
 language: [zh, en]
 tags: [gpt, pretrained, causal-lm, transformer]
 license: apache-2.0
-library_name: transformers
 pipeline_tag: text-generation
 ---
 
@@ -152,6 +153,8 @@ Decoder-only transformer language model ({n_params / 1e9:.1f}B parameters).
 ## Usage
 
 ```python
+import torch
+
 from model import GPTForCausalLM
 from tokenizer import GPTTokenizer
 

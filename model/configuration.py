@@ -240,7 +240,7 @@ class GPTConfig:
 
     @classmethod
     def mini(cls) -> "GPTConfig":
-        """迷你配置 (~50M 参数)。
+        """迷你配置 (~56M 参数)。
         
         适用于: 代码调试、单元测试、流程验证。
         可在消费级 GPU (4GB+) 上运行。
@@ -256,7 +256,7 @@ class GPTConfig:
 
     @classmethod
     def small(cls) -> "GPTConfig":
-        """小型配置 (~470M 参数)。
+        """小型配置 (~344M 参数)。
         
         适用于: 小规模实验、概念验证、学术研究。
         推荐 GPU: 8GB+ VRAM。
@@ -272,7 +272,7 @@ class GPTConfig:
 
     @classmethod
     def base(cls) -> "GPTConfig":
-        """基础配置 (~1.3B 参数)。
+        """基础配置 (~1.1B 参数)。
         
         适用于: 标准预训练实验。
         推荐 GPU: 24GB+ VRAM (单卡) 或多卡并行。
@@ -288,7 +288,7 @@ class GPTConfig:
 
     @classmethod
     def large(cls) -> "GPTConfig":
-        """大型配置 (~7B 参数)。
+        """大型配置 (~5.9B 参数)。
         
         适用于: 大规模预训练。
         推荐 GPU: 多卡 80GB A100/H100。

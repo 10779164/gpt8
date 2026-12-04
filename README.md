@@ -1,7 +1,9 @@
 # GPT — 大语言模型预训练框架
 
 > 基于 PyTorch 从零构建的 Decoder-Only Transformer 大语言模型预训练框架。  
-> 采用当前主流 LLM 架构技术，输出产物兼容 HuggingFace 开源模型格式。
+> 采用 LLaMA 系常用的 RMSNorm、RoPE、SwiGLU 和 GQA；模型权重使用
+> HuggingFace 风格的配置与权重文件，但模型类本身不是
+> `transformers.PreTrainedModel`。
 
 ---
 
@@ -13,7 +15,7 @@
 flowchart LR
     subgraph Data["1. 数据准备 (scripts/prepare_data.py)"]
         A1["原始语料<br/>(.txt / .jsonl)"] --> A3["流式切分训练/验证集<br/>(split_files)"]
-        A3 --> A5["原始文本切分文件<br/>(train_split.txt / val_split.txt)"]
+        A3 --> A5["原始文本切分文件<br/>(train_split.jsonl / val_split.jsonl)"]
         A5 --> A2["仅用训练集分层采样<br/>训练 BPE 分词器"]
     end
 
@@ -25,7 +27,7 @@ flowchart LR
     end
 
     subgraph Output["3. 输出产物 & 应用"]
-        C1["final_model/<br/>(HuggingFace 兼容格式)"]
+        C1["final_model/<br/>(HuggingFace 风格格式)"]
         C2["文本生成<br/>(generate.py)"]
         C3["HF 格式导出<br/>(scripts/export_hf.py)"]
     end
@@ -40,48 +42,178 @@ flowchart LR
 
 ### 2. 模型内部架构 (model/model.py)
 
+本项目实现的是 **Decoder-Only、自回归、因果语言模型**。完整模型由 Token
+Embedding、`N` 个 `GPTDecoderLayer`、Final RMSNorm 和 LM Head 组成；训练时
+使用 Next-Token Prediction 与分块 Cross-Entropy，推理时使用 RoPE 和 KV Cache。
+
 ```mermaid
 flowchart TD
-    IN["Input IDs: (B, S)"] --> EMB["nn.Embedding<br/>vocab_size → hidden_size"]
-    EMB --> L0
+    IN["Input IDs<br/>(B, S)"]
+    EMB["Token Embedding<br/>nn.Embedding(V, D)"]
+    STACK["GPTDecoderLayer × N<br/>Pre-RMSNorm + Residual"]
+    NORM["Final RMSNorm"]
+    HIDDEN["Contextual Hidden States<br/>(B, S, D)"]
+    HEAD["LM Head<br/>nn.Linear(D, V), bias=False"]
+    LOGITS["Logits<br/>(B, S, V)"]
 
-    subgraph Layer["GPTDecoderLayer × N (Pre-Norm)"]
-        L0["Hidden States: (B, S, D)"] --> N1["RMSNorm"]
-        N1 --> ATTN["GPTAttention<br/>(Q/K/V Proj → RoPE → KV Cache → GQA → SDPA/FlashAttn → O Proj)"]
-        L0 --> ADD1(("+"))
-        ATTN --> ADD1
+    IN --> EMB --> STACK --> NORM --> HIDDEN
+    HIDDEN --> HEAD --> LOGITS
 
-        ADD1 --> N2["RMSNorm"]
-        N2 --> MLP["GPTMLP (SwiGLU)<br/>(SiLU(x·W_gate) ⊙ (x·W_up)) · W_down"]
-        ADD1 --> ADD2(("+"))
-        MLP --> ADD2
+    HIDDEN --> TRAIN["训练分支<br/>return_logits=False"]
+    LOGITS --> INFER["推理分支<br/>Autoregressive Generate"]
+
+    subgraph TrainPath["训练显存优化"]
+        TRAIN --> CHUNK["Chunked LM Head + Shift CE<br/>避免构造完整巨型 Logits"]
+        CHUNK --> NTP["Next-Token Prediction Loss"]
     end
 
-    ADD2 --> FN["Final RMSNorm"]
-    FN --> HEAD["LM Head (nn.Linear)<br/>hidden_size → vocab_size"]
-    HEAD --> LOGITS["Logits: (B, S, V)"]
-    LOGITS --> LOSS["Cross-Entropy Loss<br/>(Shift Next-Token Prediction)"]
-    LOGITS --> GEN["Auto-Regressive Generate<br/>(Repetition Penalty → Temp → Top-K/P)"]
+    subgraph InferPath["逐 token 推理"]
+        INFER --> KVC["N 层 KV Cache<br/>(B, H_kv, S_past, D_head)"]
+        KVC --> SAMPLE["Temperature / Top-K / Top-P<br/>Repetition Penalty"]
+        SAMPLE --> NEXT["Next Token"]
+        NEXT -.->|"append token, reuse KV Cache"| IN
+    end
 ```
+
+#### Decoder Block 内部结构
+
+每个 `GPTDecoderLayer` 包含一个因果自注意力子层和一个 SwiGLU 前馈网络子层，
+两个子层都采用 **Pre-Norm + 残差连接**：
+
+```mermaid
+flowchart TD
+    X["输入 x<br/>(B, S, D)"]
+    N1["RMSNorm<br/>(B, S, D)"]
+    QKV["Q/K/V Projection<br/>no bias"]
+    ROPE["RoPE<br/>仅旋转 Q 与 K"]
+    CACHE["可选 KV Cache<br/>拼接历史 K/V"]
+    GQA["GQA<br/>重复 KV 组以匹配 Q 头"]
+    ATTN["Causal Attention<br/>SDPA / 手动 Softmax"]
+    O["Output Projection<br/>(B, S, D)"]
+    R1["Residual Add<br/>x = x + Attention(RMSNorm(x))"]
+    N2["RMSNorm<br/>(B, S, D)"]
+    GATE["Gate Projection<br/>D → F"]
+    UP["Up Projection<br/>D → F"]
+    SILU["SiLU(gate)"]
+    MUL["Element-wise Multiply<br/>(B, S, F)"]
+    DOWN["Down Projection<br/>F → D"]
+    R2["Residual Add<br/>x = x + SwiGLU_MLP(RMSNorm(x))"]
+    OUT["输出 x'<br/>(B, S, D)"]
+
+    X --> N1 --> QKV
+    QKV --> ROPE --> CACHE --> GQA --> ATTN --> O --> R1
+    X --> R1 --> N2
+    N2 --> GATE --> SILU --> MUL
+    N2 --> UP --> MUL
+    MUL --> DOWN --> R2
+    R1 --> R2 --> OUT
+```
+
+图中维度含义：`B` 为 micro-batch size，`S` 为序列长度，`D` 为
+`hidden_size`，`F` 为 `intermediate_size`，`V` 为词表大小，`H_q` 为 Query
+头数，`H_kv` 为 Key/Value 头数，`D_head = D / H_q`。
+
+#### 组件与维度
+
+| 组件 | 实现 | 数量 / 维度 | 说明 |
+|---|---|---:|---|
+| Token Embedding | `nn.Embedding(V, D)` | `V × D` | 不额外加入绝对位置向量 |
+| Decoder Block | `GPTDecoderLayer` | 每个预设为 `N` 层 | Pre-Norm、因果注意力、SwiGLU |
+| RMSNorm | `RMSNorm` | 每层 2 个 + 最终 1 个 | `eps = 1e-5` |
+| Q Projection | `nn.Linear(D, D, bias=False)` | `D × D` | 输出 `H_q × D_head` |
+| K / V Projection | `nn.Linear(..., bias=False)` | 各 `D × (H_kv × D_head)` | GQA 降低 K/V 大小与 KV Cache |
+| Attention Output | `nn.Linear(..., bias=False)` | `D × D` | 多头输出合并后投影 |
+| SwiGLU Gate / Up | `nn.Linear(D, F, bias=False)` | 各 `D × F` | `SiLU(gate) ⊙ up` |
+| SwiGLU Down | `nn.Linear(F, D, bias=False)` | `F × D` | 回到 `hidden_size` |
+| Final RMSNorm | `RMSNorm(D)` | `D` | 最后一层输出归一化 |
+| LM Head | `nn.Linear(D, V, bias=False)` | `D × V` | 与输入 Embedding 权重不共享 |
+
+#### 张量 Shape 变化
+
+```text
+input_ids                         (B, S)
+  → token embedding               (B, S, D)
+  → N × Decoder Block             (B, S, D)
+  → final RMSNorm                (B, S, D)
+  → hidden states                (B, S, D)
+  → LM Head                      (B, S, V)
+```
+
+单个注意力子层的内部 shape：
+
+```text
+hidden_states                    (B, S, D)
+Q                               (B, H_q, S, D_head)
+K / V                           (B, H_kv, S, D_head)
+K / V after GQA repeat           (B, H_q, S, D_head)
+attention output                 (B, S, D)
+```
+
+单个 SwiGLU 子层的内部 shape：
+
+```text
+hidden_states                    (B, S, D)
+gate / up                       (B, S, F)
+SiLU(gate) * up                 (B, S, F)
+down projection                 (B, S, D)
+```
+
+DDP 训练和分块损失路径中，单次前向的总体计算量不变，但不会一次性为全部
+`B × S` 个位置分配 `(B, S, V)` Logits，而是每次只为 `loss_chunk_size` 个 token
+构造 LM Head 输出并计算交叉熵。
+
+#### 参数量公式
+
+当前实现默认 `bias=False`，输入 Embedding 与 LM Head **不共享权重**。参数总量
+可写为：
+
+```text
+Params =
+    2 × V × D                                      # Token Embedding + LM Head
+    + D                                            # Final RMSNorm
+    + N × [
+        2 × D²                                     # Q + O Projection
+        + 2 × D × (H_kv × D_head)                  # K + V Projection
+        + 3 × D × F                                # SwiGLU gate/up/down
+        + 2 × D                                    # 两个 RMSNorm
+      ]
+```
+
+例如 Mini 配置在 `V=32000, D=512, F=1376, N=8, H_q=8, H_kv=4` 时共有
+`55,976,448` 个参数。若将 `tie_word_embeddings` 改为 `True`，总参数量会减少
+一个 `V × D`。
 
 ---
 
-## 🏗️ 架构特性
+## 🧠 关键技术与训练机制
 
 本项目参考 **LLaMA-3 / Mistral / Qwen2** 等开源大模型的架构设计：
 
-| 技术 | 说明 |
-|------|------|
-| **RMSNorm** | Pre-Normalization，移除 mean-centering，比 LayerNorm 更高效 |
-| **RoPE** | 旋转位置编码，支持长序列外推 ($\theta=500000$) |
-| **SwiGLU** | 门控线性单元激活函数，性能优于 ReLU/GELU |
-| **GQA** | Grouped Query Attention，减少 KV Cache 显存占用 |
-| **Flash Attention** | 通过 PyTorch 2.0+ `scaled_dot_product_attention` 自动启用 |
-| **KV Cache** | 推理时缓存历史 Key/Value，加速自回归生成 |
-| **BPE 分词器** | Byte-Pair Encoding，字节级分词，无 OOV 问题 |
-| **Mixed Precision** | BF16/FP16 混合精度训练 |
-| **Gradient Checkpointing** | 以计算换显存，降低激活显存占用 |
-| **DDP** | 多 GPU 分布式数据并行 |
+| 类别 | 技术 | 当前实现与作用 |
+|---|---|---|
+| 模型结构 | **Decoder-Only Causal Transformer** | 只使用因果自注意力；每个 token 只能看到自身及之前的 token |
+| 归一化 | **Pre-RMSNorm** | 对每个子层输入先归一化；移除 mean-centering，仅用均方根缩放 |
+| 位置编码 | **RoPE** | 对 Q/K 应用旋转位置编码；默认 `rope_theta = 500000.0` |
+| 前馈网络 | **SwiGLU** | `(SiLU(xW_gate) ⊙ xW_up)W_down`，使用 3 个无 bias 线性层 |
+| 注意力 | **GQA** | 多个 Query 头共享一组 K/V 头；默认预设有 2–4 个 Q 头共享 1 组 KV |
+| 注意力内核 | **PyTorch SDPA / Flash Attention** | `use_flash_attention=True` 且环境支持时调用 `scaled_dot_product_attention`；不可用时回退手动注意力 |
+| 推理优化 | **KV Cache** | 缓存历史 K/V，避免自回归生成时重复计算历史 token |
+| 混合精度 | **BF16 / FP16 AMP** | 默认 BF16；FP16 使用 `GradScaler`，BF16 不使用梯度缩放 |
+| 显存优化 | **Gradient Checkpointing** | 训练时重算激活，降低显存占用；默认标准配置开启 |
+| 训练稳定性 | **全局梯度裁剪** | 默认最大梯度范数 `1.0` |
+| 优化器 | **AdamW / Fused AdamW** | 默认 `betas=(0.9, 0.95)`、`eps=1e-8`；支持时自动使用 fused 实现 |
+| 学习率 | **Warmup + Cosine Decay** | 线性 warmup 后按 cosine 从峰值学习率衰减到最小学习率 |
+| 批处理 | **Gradient Accumulation** | 小显存 micro-batch 累积为更大的有效 batch |
+| 分布式 | **PyTorch DDP** | 多 GPU 数据并行；梯度累积的中间步通过 `no_sync()` 减少通信 |
+| 损失计算 | **Chunked Cross-Entropy** | 分块执行 LM Head + CE，避免 `(B, S, V)` Logits 和 FP32 临时缓冲占满显存 |
+| 评估 | **Token-weighted Validation** | 各 rank 的验证 Loss 按有效预测 token 数加权，避免短序列被过度放大 |
+| 数据 | **Streaming Dataset** | JSONL/TXT 流式读取和实时分词，避免加载完整语料到内存 |
+| 分词 | **Byte-Level BPE** | 字节级 BPE，32K 词表，包含 BOS/EOS/PAD/UNK 等特殊 token |
+| 权重格式 | **safetensors** | 默认导出安全、无 pickle 的权重；不可用时回退 `pytorch_model.bin` |
+
+需要注意：当前代码原生实现的是 **DDP 数据并行**。`large` 预设的训练仍需要
+外部设备级方案或进一步接入 FSDP/ZeRO/张量并行；README 不会把尚未实现的并行
+能力描述为项目内置功能。
 
 ## 📁 项目结构
 
@@ -105,6 +237,8 @@ gpt8/
 │   ├── prepare_data.py         # 数据预处理脚本
 │   ├── export_hf.py            # HuggingFace 格式导出
 │   └── convert_checkpoint.py   # Checkpoint 转换
+├── tests/
+│   └── test_training_correctness.py  # loss / shift / norm / dataset 回归测试
 ├── train.py                    # 主训练脚本 (Trainer / TrainConfig)
 ├── generate.py                 # 文本生成脚本
 ├── requirements.txt            # 依赖
@@ -117,6 +251,9 @@ gpt8/
 
 ```bash
 pip install -r requirements.txt
+
+# 训练正确性回归测试（无需 GPU）
+python -m unittest discover -s tests -v
 ```
 
 ### 2. 准备数据
@@ -126,7 +263,7 @@ pip install -r requirements.txt
 ```bash
 # 训练分词器 + 流式切分原始语料（不再生成 .bin 文件）
 python scripts/prepare_data.py \
-    --input_files corpus/train.txt \
+    --input_files corpus/train.jsonl \
     --output_dir data \
     --tokenizer_dir tokenizer_output \
     --train_tokenizer \
@@ -136,25 +273,44 @@ python scripts/prepare_data.py \
     --val_ratio 0.01
 ```
 
-> **低内存说明**：`prepare_data.py` 先流式切分训练/验证集，再只使用训练集训练分词器，避免验证集泄漏。`--tokenizer_max_mb 500` 表示按文件大小比例、跨文件区段分层随机采样最多 500MB 文本；`--tokenizer_sample_chunks 64` 控制大文件最多拆成多少个随机块；设为 `0` 则顺序读取完整训练集。BPE 通常不需要扫描全部语料，32K 词表建议从 300–500MB 均衡采样起步。
+> **低内存说明**：`prepare_data.py` 先流式切分训练/验证集，再只使用训练集训练分词器，避免验证集泄漏。`--tokenizer_max_mb 500` 表示按文件大小比例、跨文件区段分层随机采样最多 500MB 文本；`--tokenizer_sample_chunks 64` 控制大文件最多拆成多少个随机块，且必须大于 `0`。只有 `--tokenizer_max_mb 0` 才表示顺序读取完整训练集。BPE 通常不需要扫描全部语料，32K 词表建议从 300–500MB 均衡采样起步。
+
+对于 1TB 级语料，不建议把全量文本交给 BPE trainer。推荐从训练集分层采样
+500MB–1GB，并增加随机块数量；流程仍只保持采样块级别的内存占用：
+
+```bash
+python scripts/prepare_data.py \
+    --input_files /data/dataset/pretrain_t2t_mini.jsonl \
+    --output_dir data \
+    --tokenizer_dir tokenizer_output \
+    --train_tokenizer \
+    --vocab_size 32000 \
+    --tokenizer_max_mb 1000 \
+    --tokenizer_sample_chunks 128 \
+    --val_ratio 0.01
+```
+
+采样完成后应使用未参与训练的一小部分文本检查压缩率（tokens/byte）和特殊
+token 泄漏；若压缩率明显偏低，再扩大采样预算或调整词表大小，而不是一次扫描
+整个 1TB 文件。
 
 输出：
 - `tokenizer_output/` — BPE 分词器
-- `data/train_split.txt` — 切分后的训练原始文本（若输入为 `.jsonl` 则为 `train_split.jsonl`）
-- `data/val_split.txt` — 切分后的验证原始文本（若输入为 `.jsonl` 则为 `val_split.jsonl`）
+- `data/train_split.jsonl` — 切分后的训练原始文本（`.txt` 输入时为 `train_split.txt`）
+- `data/val_split.jsonl` — 切分后的验证原始文本（`.txt` 输入时为 `val_split.txt`）
 
 ### 3. 开始训练
 
 训练时通过 `StreamingTextDataset` 直接流式读取原始文本并实时分词：
 
 ```bash
-# 单 GPU 训练（Mini 配置，~56M 参数，默认读取 data/train_split.txt）
+# 单 GPU 训练（Mini 配置，~56M 参数，默认读取 data/train_split.jsonl）
 python train.py --config configs/pretrain_mini.yaml
 
 # 直接指定自定义的原始数据文件（如 /data/data.txt 或 .jsonl）
-python train.py --config configs/pretrain_mini.yaml --train_data_path /data/data.txt
+python train.py --config configs/pretrain_mini.yaml --train_data_path /data/data.jsonl
 
-# 单 GPU 训练（Base 配置，~1.3B 参数）
+# 单 GPU 训练（Base 配置，~1.1B 参数；通常需要多卡 FSDP/ZeRO）
 python train.py --config configs/pretrain.yaml
 
 # 多 GPU 训练（DDP）
@@ -180,48 +336,70 @@ python generate.py --model_path output/final_model --interactive
 python scripts/export_hf.py \
     --model_path output/final_model \
     --output_dir output/hf_model \
-    --model_name "GPT-1.3B"
+    --model_name "GPT-1.1B"
 ```
 
 ## 📦 训练输出产物
 
-训练完成后，`output/final_model/` 目录下的文件与开源大模型（如 LLaMA、Qwen）的输出格式完全一致：
+训练完成后，`output/final_model/` 使用 HuggingFace 风格的目录和权重格式：
 
 ```
 output/final_model/
 ├── config.json                    # 模型配置
 ├── generation_config.json         # 生成配置
-├── model.safetensors              # 模型权重 (safetensors 格式)
-├── model.safetensors.index.json   # 权重索引 (分片信息)
+├── model.safetensors              # 模型权重 (默认)
+├── model.safetensors.index.json   # 单文件权重索引 (仅默认格式生成)
 ├── tokenizer.json                 # BPE 分词器
 ├── tokenizer_config.json          # 分词器配置
 ├── special_tokens_map.json        # 特殊 token 映射表
 └── README.md                      # 模型卡片 (Model Card)
 ```
 
+如果运行环境没有 `safetensors`，权重会回退为 `pytorch_model.bin`，此时不会
+生成指向不存在文件的 `model.safetensors.index.json`。
+
 各文件说明：
 
-| 文件 | 说明 | 对标开源模型 |
+| 文件 | 说明 | 兼容性 |
 |------|------|-------------|
-| `config.json` | 模型架构参数（`hidden_size`, `num_hidden_layers` 等） | ✅ LLaMA / Qwen / Mistral |
-| `model.safetensors` | 模型权重，safetensors 安全序列化格式 | ✅ HuggingFace 标准 |
-| `model.safetensors.index.json` | 权重文件索引（大模型分片时使用） | ✅ HuggingFace 标准 |
-| `generation_config.json` | 默认生成参数（`temperature`, `top_p` 等） | ✅ HuggingFace 标准 |
-| `tokenizer.json` | 完整的 BPE 分词器定义 | ✅ HuggingFace tokenizers |
-| `tokenizer_config.json` | 分词器元配置 | ✅ HuggingFace 标准 |
-| `special_tokens_map.json` | BOS/EOS/PAD/UNK 等特殊 token 映射 | ✅ HuggingFace 标准 |
-| `README.md` | 模型卡片，含架构和训练信息 | ✅ HuggingFace Model Card |
+| `config.json` | 模型架构参数（`hidden_size`, `num_hidden_layers` 等） | HF 风格字段 |
+| `model.safetensors` | 默认模型权重，safetensors 安全序列化格式 | 标准 safetensors |
+| `model.safetensors.index.json` | 所有 key 都指向同一个权重文件的索引 | 不是分片 checkpoint |
+| `pytorch_model.bin` | `safetensors` 不可用时的权重回退 | PyTorch state dict |
+| `generation_config.json` | 默认生成参数（`temperature`, `top_p` 等） | HF 风格字段 |
+| `tokenizer.json` | 完整的 BPE 分词器定义 | 通常可由 `AutoTokenizer` 加载 |
+| `tokenizer_config.json` | 分词器元配置 | 通常可由 `AutoTokenizer` 加载 |
+| `special_tokens_map.json` | BOS/EOS/PAD/UNK 等特殊 token 映射 | HF 风格字段 |
+| `README.md` | 模型卡片，含架构和训练信息 | HF 风格 Model Card |
+
+当前 `GPTForCausalLM` 是项目自定义的 `torch.nn.Module`，不保证可直接通过
+`transformers.AutoModelForCausalLM.from_pretrained()` 加载。项目内应使用
+`GPTForCausalLM.from_pretrained()`。
 
 ## ⚙️ 模型规模预设
 
-| 配置 | 参数量 | Hidden | Layers | Heads | KV Heads | FFN | 适用场景 |
-|------|--------|--------|--------|-------|----------|-----|---------|
-| `mini` | ~50M | 512 | 8 | 8 | 4 | 1376 | 调试验证 |
-| `small` | ~470M | 1024 | 24 | 16 | 8 | 2752 | 小规模实验 |
-| `base` | ~1.3B | 2048 | 22 | 32 | 8 | 5504 | 标准训练 |
-| `large` | ~7B | 4096 | 32 | 32 | 8 | 11008 | 大规模训练 |
+| 配置 | 精确参数量 | Hidden `D` | Blocks `N` | Q Heads | KV Heads | Head Dim | GQA | FFN `F` | 上下文 | 适用场景 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| `mini` | 55,976,448 (~56M) | 512 | 8 | 8 | 4 | 64 | 2 | 1376 | 2048 | 单卡调试与流程验证 |
+| `small` | 343,983,104 (~344M) | 1024 | 24 | 16 | 8 | 64 | 2 | 2752 | 4096 | 小规模实验 |
+| `base` | 1,105,815,552 (~1.1B) | 2048 | 22 | 32 | 8 | 64 | 4 | 5504 | 4096 | 标准预训练、多卡 DDP |
+| `large` | 5,933,109,248 (~5.9B) | 4096 | 32 | 32 | 8 | 128 | 4 | 11008 | 8192 | 大规模训练，需要 FSDP/ZeRO/TP |
 
-通过 `configs/pretrain.yaml` 中的 `model_config` 字段切换。
+四个预设共同使用：
+
+| 参数 | 默认值 |
+|---|---:|
+| `vocab_size` | 32000 |
+| `rope_theta` | 500000.0 |
+| `rms_norm_eps` | 1e-5 |
+| `hidden_act` | `silu` |
+| `attention_dropout` / `hidden_dropout` | 0.0 / 0.0 |
+| `tie_word_embeddings` | `False` |
+| `use_flash_attention` | `True` |
+| 线性层和 Embedding 初始化 | `Normal(0, 0.02)` |
+
+通过 `configs/pretrain.yaml` 中的 `model_config` 字段切换预设；`vocab_size`、
+`max_seq_len` 和 `gradient_checkpointing` 会由训练配置覆盖到模型配置。
 
 ## 🔧 训练超参数
 
@@ -232,7 +410,7 @@ output/final_model/
 | Optimizer | AdamW | $\beta_1=0.9, \beta_2=0.95, \epsilon=10^{-8}$ |
 | Learning Rate | 3e-4 | 峰值学习率 |
 | LR Schedule | Cosine Decay | 带线性 warmup |
-| Warmup Steps | 2000 | 线性预热步数 |
+| Warmup Steps | 2000 | 线性预热的 optimizer 更新次数 |
 | Weight Decay | 0.1 | 仅对权重矩阵施加 |
 | Gradient Clipping | 1.0 | 全局梯度范数裁剪 |
 | Batch Size | 8 × 4 GPUs × 4 accum = 128 | 有效批大小 |
@@ -241,12 +419,18 @@ output/final_model/
 
 ## 📉 Epoch 与训练 Token 预算
 
-本项目预训练默认由 `max_steps` 控制停止，`max_epochs` 只是额外的安全上限。这里的 `global_step` 是 **micro-batch 步数**，不是参数更新次数：
+本项目预训练默认由 `max_steps` 控制停止，`max_epochs` 只是额外的安全上限。
+这里的 `global_step` 是 **optimizer 参数更新次数**；`micro_step` 才记录
+micro-batch 次数。日志、学习率、评估和 checkpoint 都按参数更新步计数。
 
 ```text
-优化器更新次数 = max_steps / gradient_accumulation_steps
-读取 token 总数 = max_steps × batch_size × max_seq_len × GPU 数量
-每个 epoch 的步数 ≈ 训练集 token 数 / (batch_size × max_seq_len × GPU 数量)
+读取 token 总数 =
+    max_steps × gradient_accumulation_steps × batch_size × max_seq_len × GPU 数量
+
+每个 epoch 的 optimizer 更新次数 ≈
+    训练集 token 数 /
+    (gradient_accumulation_steps × batch_size × max_seq_len × GPU 数量)
+
 训练 epoch 数 ≈ 目标 token 预算 / 训练集 token 数
 ```
 
@@ -254,17 +438,35 @@ output/final_model/
 
 | 配置 | 单卡读取 tokens | 四卡读取 tokens |
 |---|---:|---:|
-| `pretrain_mini.yaml` | 约 0.082B | 约 0.328B |
-| `pretrain.yaml` | 约 3.28B | 约 13.1B |
+| `pretrain_mini.yaml` | 约 0.655B | 约 2.62B |
+| `pretrain.yaml` | 约 13.1B | 约 52.4B |
 
 设置建议：
 
 - 预训练优先按 token 预算设置 `max_steps`，不要机械地追求整数 epoch。
-- 语料 token 数远大于预算时，训练可能不足 1 个 epoch，这是正常的；大数据语料通常 1 个 epoch 左右已经足够。
+- 用“目标 token 预算 ÷ 每个 optimizer step 读取的 token 数”反推 `max_steps`。
+- 语料 token 数远大于预算时，训练可能不足 1 个 epoch，这是正常的；高质量、
+  经过去重的大规模语料通常训练约 1 个 epoch 已经足够。
 - 语料较小时，可以训练 2–4 个 epoch，但必须以验证集 loss/perplexity 是否持续下降为准。
-- 作为计算量下限，可先从约 20 tokens/参数起步。例如 1.3B 模型约需 26B tokens，50M 模型约需 1B tokens；实际预算还受数据质量和可用算力约束。
+- 作为计算量下限，可先从约 20 tokens/参数起步。例如 1.1B 模型约需
+  22B tokens，56M 模型约需 1.1B tokens；实际预算还受数据质量和可用算力约束。
 - `max_epochs` 提前停止时不会重新缩放 cosine 学习率，因此应把 `max_steps` 设置为真实计划预算，`max_epochs` 仅用于防止小数据被过多重复。
 - 当前实现没有自动 early stopping 或“最佳验证集 checkpoint”选择，应根据 `eval_steps` 的验证曲线手动选择。
+- 修复前的 checkpoint 使用 micro-batch `global_step`，且存在重复 next-token
+  shift。新代码会拒绝恢复这类旧 checkpoint，避免把错误目标函数的结果当作有效预训练结果。
+
+## 🧱 大规模训练边界
+
+当前训练栈适合单机 DDP 和小/中型模型的可靠训练，但不等同于 LLaMA/DeepSeek
+等前沿模型使用的完整训练系统：
+
+- 16GB 显卡适合 `mini`。`base`/`large` 需要多卡，并应增加 FSDP、ZeRO 或张量并行；
+  单纯 DDP 会在每张卡复制完整模型、梯度和优化器状态。
+- checkpoint 当前由 master 写完整 state dict，尚未实现分片保存和分片恢复。
+- 数据管线支持流式读取，但没有文档级全局去重、质量分类器、source mixture
+  权重，也没有预先 packed 的全局随机 shard 采样。
+- 大语料长时间训练建议先离线分词并生成确定性 packed shards，减少每个 epoch
+  重复 tokenization 的 CPU 开销；当前 `StreamingTextDataset` 会实时分词。
 
 ## 📋 训练数据格式
 

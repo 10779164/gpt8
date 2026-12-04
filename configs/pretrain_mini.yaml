@@ -1,10 +1,10 @@
-# GPT Mini 配置 (~50M 参数) —— 用于快速调试和验证
+# GPT Mini 配置 (~56M 参数) —— 用于快速调试和验证
 # Usage: python train.py --config configs/pretrain_mini.yaml
 
 # train_data_path: "data/train.bin"
 # val_data_path: "data/val.bin"
-train_data_path: "data/train_split.txt"
-val_data_path: "data/val_split.txt"
+train_data_path: "data/train_split.jsonl"
+val_data_path: "data/val_split.jsonl"
 tokenizer_path: "tokenizer_output"
 
 model_config: "mini"

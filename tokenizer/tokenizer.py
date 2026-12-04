@@ -85,14 +85,10 @@ class GPTTokenizer:
         Returns:
             token ID 列表
         """
-        if not add_special_tokens:
-            # 临时禁用 post_processor 以跳过特殊 token 的添加
-            saved_processor = self._tokenizer.post_processor
-            self._tokenizer.post_processor = None
-            encoding = self._tokenizer.encode(text)
-            self._tokenizer.post_processor = saved_processor
-        else:
-            encoding = self._tokenizer.encode(text)
+        encoding = self._tokenizer.encode(
+            text,
+            add_special_tokens=add_special_tokens,
+        )
 
         ids = encoding.ids
         if max_length is not None:
@@ -139,7 +135,10 @@ class GPTTokenizer:
             )
             self._tokenizer.enable_truncation(max_length=max_length)
 
-        encodings = self._tokenizer.encode_batch(texts)
+        encodings = self._tokenizer.encode_batch(
+            texts,
+            add_special_tokens=add_special_tokens,
+        )
         input_ids = [enc.ids for enc in encodings]
         attention_mask = [enc.attention_mask for enc in encodings]
 

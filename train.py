@@ -76,7 +76,8 @@ class TrainConfig:
     """训练数据路径 (直接读取原始 .txt / .jsonl 文件)。"""
     
     val_data_path: Optional[str] = None
-    """验证数据路径 (直接读取原始 .txt / .jsonl 文件)。如果为 None 或文件不存在则跳过验证。"""
+    """验证数据路径 (直接读取原始 .txt / .jsonl 文件)。
+    为 None 时禁用验证；配置了路径但文件不存在时会直接报错。"""
     
     tokenizer_path: str = "tokenizer_output"
     """分词器目录路径。"""
@@ -86,7 +87,7 @@ class TrainConfig:
 
     # ── 模型配置 ──
     model_config: str = "base"
-    """模型规模预设: mini (~50M) / small (~470M) / base (~1.3B) / large (~7B)。"""
+    """模型规模预设: mini (~56M) / small (~344M) / base (~1.1B) / large (~5.9B)。"""
     
     vocab_size: int = 32000
     """词表大小，需与分词器一致。"""
@@ -104,7 +105,7 @@ class TrainConfig:
     等效于将 batch size 扩大 N 倍，但不增加显存占用。"""
     
     max_steps: int = 100000
-    """最大训练步数 (一步 = 一次参数更新)。"""
+    """最大训练步数 (一步 = 完成一次 optimizer 参数更新，而不是一次 micro-batch)。"""
     
     max_epochs: Optional[int] = None
     """最大训练 epoch 数，与 max_steps 二选一，先达到的为准。"""
@@ -155,16 +156,16 @@ class TrainConfig:
     """训练输出目录 (checkpoint、最终模型等)。"""
     
     save_steps: int = 5000
-    """每 N 步保存一次 checkpoint。"""
+    """每 N 次参数更新保存一次 checkpoint。"""
     
     save_total_limit: int = 3
     """最多保留 N 个 checkpoint，自动删除最旧的。"""
     
     eval_steps: int = 1000
-    """每 N 步在验证集上评估一次。"""
+    """每 N 次参数更新在验证集上评估一次。"""
     
     log_steps: int = 10
-    """每 N 步打印一次训练日志。"""
+    """每 N 次参数更新打印一次训练日志。"""
     
     logging_dir: str = "logs"
     """TensorBoard 日志目录。"""
@@ -285,6 +286,9 @@ class Trainer:
         self.setup_logging()
 
         self.global_step = 0
+        self.micro_step = 0
+        self._micro_steps_in_update = 0
+        self._accumulated_loss = None
         self.tokens_processed = 0
         self.best_val_loss = float("inf")
         self.start_time = time.time()
@@ -439,8 +443,17 @@ class Trainer:
         self.tokenizer = GPTTokenizer(self.config.tokenizer_path)
         self.train_sampler = None
 
+        train_data_path = self._resolve_raw_data_path(self.config.train_data_path)
+        if not os.path.exists(train_data_path):
+            raise FileNotFoundError(
+                f"训练数据文件不存在: '{self.config.train_data_path}'。\n"
+                f"请确认以下任一操作:\n"
+                f"  1) 先运行数据准备脚本生成切分文件: python scripts/prepare_data.py --input_files <你的语料> --train_tokenizer\n"
+                f"  2) 或通过 --train_data_path 直接指定原始语料路径: python train.py --config configs/pretrain_mini.yaml --train_data_path <你的语料路径>"
+            )
+
         self.train_dataset = StreamingTextDataset(
-            file_paths=self.config.train_data_path,
+            file_paths=train_data_path,
             tokenizer=self.tokenizer,
             seq_len=self.config.max_seq_len,
             text_key=self.config.text_key,
@@ -460,9 +473,17 @@ class Trainer:
 
         # 验证集 (可选)
         self.val_loader = None
-        if self.config.val_data_path and os.path.exists(self.config.val_data_path):
+        val_data_path = None
+        if self.config.val_data_path:
+            val_data_path = self._resolve_raw_data_path(self.config.val_data_path)
+            if not os.path.exists(val_data_path):
+                raise FileNotFoundError(
+                    f"验证数据文件不存在: '{self.config.val_data_path}'。"
+                    "如果不需要验证，请在配置中将 val_data_path 设为 null。"
+                )
+
             val_dataset = StreamingTextDataset(
-                file_paths=self.config.val_data_path,
+                file_paths=val_data_path,
                 tokenizer=self.tokenizer,
                 seq_len=self.config.max_seq_len,
                 text_key=self.config.text_key,
@@ -479,9 +500,20 @@ class Trainer:
             )
 
         if self.is_master:
-            print(f"[Data] Streaming raw text from: {self.config.train_data_path}")
-            if self.val_loader:
-                print(f"[Data] Streaming val text from: {self.config.val_data_path}")
+            print(f"[Data] Streaming raw text from: {train_data_path}")
+            if self.val_loader is not None:
+                print(f"[Data] Streaming val text from: {val_data_path}")
+
+    @staticmethod
+    def _resolve_raw_data_path(path: str) -> str:
+        """解析原始数据文件路径：若默认 .txt 不存在，自动尝试同名的 .jsonl 文件。"""
+        if os.path.exists(path):
+            return path
+        if path.endswith(".txt"):
+            jsonl_path = path[:-4] + ".jsonl"
+            if os.path.exists(jsonl_path):
+                return jsonl_path
+        return path
 
     def setup_optimizer(self):
         """初始化 AdamW 优化器，分离 weight decay 参数。
@@ -587,46 +619,72 @@ class Trainer:
         data_iter = iter(self.train_loader)
 
         while self.global_step < self.config.max_steps:
-            # 获取下一个 batch (自动处理 epoch 边界)
+            local_exhausted = False
+            batch = None
             try:
                 batch = next(data_iter)
             except StopIteration:
+                local_exhausted = True
+
+            # IterableDataset 的各 rank 分片大小可能不同。任一 rank 耗尽时，
+            # 所有 rank 必须同时结束当前 epoch 并重建 iterator，否则 DDP 会失步。
+            epoch_finished = self._any_rank_exhausted(local_exhausted)
+            if epoch_finished:
                 epoch += 1
-                if self.ddp and self.train_sampler is not None:
-                    self.train_sampler.set_epoch(epoch)  # DDP: 更新 sampler 的 epoch
+                if self.config.max_epochs and epoch >= self.config.max_epochs:
+                    break
+
                 data_iter = iter(self.train_loader)
-                batch = next(data_iter)
+                local_exhausted = False
+                try:
+                    batch = next(data_iter)
+                except StopIteration:
+                    local_exhausted = True
+
+                if self._any_rank_exhausted(local_exhausted):
+                    raise RuntimeError(
+                        "训练数据无法形成任何完整 batch。请确保每个 rank/worker 至少能分到 "
+                        f"batch_size={self.config.batch_size} 条非空文本，并检查 num_workers 与 DDP 分片。"
+                    )
+
                 if self.is_master:
                     print(f"\n[Train] Epoch {epoch} started")
 
-                if self.config.max_epochs and epoch >= self.config.max_epochs:
-                    break
+            if batch is None:
+                raise RuntimeError("训练迭代器未产生 batch，请检查数据文件和 DataLoader 配置。")
 
             # 动态调整学习率
             lr = get_lr(self.global_step, self.config)
             for param_group in self.optimizer.param_groups:
                 param_group["lr"] = lr
 
-            # Forward + Backward (带梯度累积)
-            loss = self._train_step(batch)
+            # Forward + Backward (带梯度累积)。global_step 只在参数真正更新后递增。
+            loss, did_update = self._train_step(batch)
+            if not did_update:
+                continue
 
             # 日志
-            if self.global_step % self.config.log_steps == 0 and self.is_master:
+            if (
+                self.global_step == 1 or self.global_step % self.config.log_steps == 0
+            ) and self.is_master:
                 self._log_step(loss, lr, epoch)
 
-            # 评估
-            if self.global_step % self.config.eval_steps == 0 and self.val_loader and self.is_master:
+            # 评估：所有 rank 都必须进入，否则后续 DDP 参数更新可能挂起。
+            if (
+                self.val_loader is not None
+                and self.global_step % self.config.eval_steps == 0
+            ):
                 val_loss = self.evaluate()
-                self._log_eval(val_loss)
+                if self.is_master and math.isfinite(val_loss):
+                    self._log_eval(val_loss)
                 self.model.train()
 
-            # 保存 checkpoint
-            if self.global_step % self.config.save_steps == 0 and self.is_master:
+            # 保存 checkpoint (方法内部包含 master 判断和 DDP barrier)
+            if self.global_step % self.config.save_steps == 0:
                 self.save_checkpoint()
 
-            self.global_step += 1
-
         # 训练完成，保存最终模型
+        self._distributed_barrier()
         if self.is_master:
             self.save_final_model()
             print("\n" + "=" * 70)
@@ -634,9 +692,26 @@ class Trainer:
             print("=" * 70)
 
         if self.ddp:
+            self._distributed_barrier()
             dist.destroy_process_group()
 
-    def _train_step(self, batch: dict) -> float:
+    def _any_rank_exhausted(self, local_exhausted: bool) -> bool:
+        """DDP 下返回任一 rank 是否已到达当前 epoch 末尾。"""
+        if not self.ddp:
+            return local_exhausted
+
+        flag = torch.tensor(
+            [int(local_exhausted)], dtype=torch.int32, device=self.device
+        )
+        dist.all_reduce(flag, op=dist.ReduceOp.MAX)
+        return bool(flag.item())
+
+    def _distributed_barrier(self):
+        """DDP 同步点；单卡模式下为空操作。"""
+        if self.ddp:
+            dist.barrier()
+
+    def _train_step(self, batch: dict) -> tuple[Optional[float], bool]:
         """单步训练 (含梯度累积和混合精度)。
         
         梯度累积工作原理:
@@ -651,16 +726,25 @@ class Trainer:
             batch: 包含 input_ids 和 labels 的字典
             
         Returns:
-            float: 当前步的 loss 值 (未缩放)
+            (loss, did_update):
+                loss 为完成参数更新时本次累积窗口的平均 loss；
+                未完成累积时 loss 为 None。
         """
         input_ids = batch["input_ids"].to(self.device)
         labels = batch["labels"].to(self.device)
 
-        # 判断是否为梯度累积中间步
-        is_accumulating = (self.global_step + 1) % self.config.gradient_accumulation_steps != 0
+        # 判断本次 micro-step 是否完成一个梯度累积窗口。
+        is_update_step = (
+            self._micro_steps_in_update + 1
+            >= self.config.gradient_accumulation_steps
+        )
 
         # DDP: 中间步不同步梯度 (节省通信开销)
-        maybe_no_sync = self.model.no_sync() if (self.ddp and is_accumulating) else nullcontext()
+        maybe_no_sync = (
+            self.model.no_sync()
+            if (self.ddp and not is_update_step)
+            else nullcontext()
+        )
 
         with maybe_no_sync:
             with self.amp_ctx:
@@ -671,53 +755,77 @@ class Trainer:
             # 反向传播 (通过 GradScaler 管理 FP16 的缩放)
             self.scaler.scale(loss).backward()
 
-        # 累积完成后更新参数
-        if not is_accumulating:
-            if self.config.max_grad_norm > 0:
-                # 先 unscale 梯度 (FP16 需要)，然后裁剪
-                self.scaler.unscale_(self.optimizer)
-                torch.nn.utils.clip_grad_norm_(
-                    self.model.parameters(), self.config.max_grad_norm
-                )
-
-            self.scaler.step(self.optimizer)
-            self.scaler.update()
-            self.optimizer.zero_grad(set_to_none=True)  # set_to_none 更高效
+        self.micro_step += 1
+        self._micro_steps_in_update += 1
+        if self._accumulated_loss is None:
+            self._accumulated_loss = outputs.loss.detach().clone()
+        else:
+            self._accumulated_loss = self._accumulated_loss + outputs.loss.detach()
 
         # 统计已处理的 token 数
         self.tokens_processed += input_ids.numel() * self.world_size
 
-        return loss.item() * self.config.gradient_accumulation_steps
+        if not is_update_step:
+            return None, False
+
+        # 累积完成后更新参数
+        if self.config.max_grad_norm > 0:
+            # 先 unscale 梯度 (FP16 需要)，然后裁剪
+            self.scaler.unscale_(self.optimizer)
+            torch.nn.utils.clip_grad_norm_(
+                self.model.parameters(), self.config.max_grad_norm
+            )
+
+        self.scaler.step(self.optimizer)
+        self.scaler.update()
+        self.optimizer.zero_grad(set_to_none=True)  # set_to_none 更高效
+
+        logged_loss = (
+            self._accumulated_loss / self._micro_steps_in_update
+        ).item()
+        self.global_step += 1
+        self._micro_steps_in_update = 0
+        self._accumulated_loss = None
+        return logged_loss, True
 
     # ── 评估 ────────────────────────────────────────────────────────────
 
     @torch.no_grad()
     def evaluate(self) -> float:
-        """在验证集上计算 loss。
-        
-        Returns:
-            float: 验证集平均 loss
-        """
-        self.model.eval()
-        total_loss = 0.0
-        num_batches = 0
-        max_eval_batches = 100  # 最多评估 100 个 batch 以节省时间
+        """在所有 rank 的验证集分片上计算 token-weighted loss。
 
-        for batch in self.val_loader:
+        Returns:
+            float: 全局验证集平均 loss；没有有效 token 时返回 NaN。
+        """
+        if self.val_loader is None:
+            return float("nan")
+
+        self.model.eval()
+        total_loss = torch.zeros((), dtype=torch.float64, device=self.device)
+        total_valid_tokens = torch.zeros((), dtype=torch.float64, device=self.device)
+        max_eval_batches = 100  # 每个 rank 最多评估 100 个 batch
+
+        for num_batches, batch in enumerate(self.val_loader, start=1):
             input_ids = batch["input_ids"].to(self.device)
             labels = batch["labels"].to(self.device)
+            valid_tokens = (labels[..., 1:] != -100).sum().to(torch.float64)
 
             with self.amp_ctx:
                 outputs = self.model(input_ids=input_ids, labels=labels, return_logits=False)
 
-            total_loss += outputs.loss.item()
-            num_batches += 1
+            total_loss += outputs.loss.detach().to(torch.float64) * valid_tokens
+            total_valid_tokens += valid_tokens
 
             if num_batches >= max_eval_batches:
                 break
 
-        avg_loss = total_loss / max(num_batches, 1)
-        return avg_loss
+        if self.ddp:
+            dist.all_reduce(total_loss, op=dist.ReduceOp.SUM)
+            dist.all_reduce(total_valid_tokens, op=dist.ReduceOp.SUM)
+
+        if total_valid_tokens.item() == 0:
+            return float("nan")
+        return (total_loss / total_valid_tokens).item()
 
     # ── 日志 ────────────────────────────────────────────────────────────
 
@@ -766,12 +874,24 @@ class Trainer:
     # ── Checkpoint ──────────────────────────────────────────────────────
 
     def save_checkpoint(self):
-        """保存训练 checkpoint (包含模型权重、优化器状态、训练进度)。"""
+        """保存训练 checkpoint (包含模型权重、优化器状态、训练进度)。
+
+        所有 rank 都进入此方法，但只有 master 写盘；前后 barrier 保证
+        其他 rank 不会在 checkpoint 完成前继续推进训练。
+        """
+        self._distributed_barrier()
+        if not self.is_master:
+            self._distributed_barrier()
+            return
+
         ckpt_dir = os.path.join(self.config.output_dir, "checkpoints", f"step_{self.global_step}")
         os.makedirs(ckpt_dir, exist_ok=True)
 
         checkpoint = {
             "global_step": self.global_step,
+            "micro_step": self.micro_step,
+            "step_unit": "optimizer_update",
+            "gradient_accumulation_steps": self.config.gradient_accumulation_steps,
             "tokens_processed": self.tokens_processed,
             "best_val_loss": self.best_val_loss,
             "model_state_dict": self.raw_model.state_dict(),
@@ -785,6 +905,7 @@ class Trainer:
 
         print(f"  → Checkpoint saved to {ckpt_dir}")
         self._cleanup_checkpoints()
+        self._distributed_barrier()
 
     def _cleanup_checkpoints(self):
         """保留最新的 N 个 checkpoint，删除旧的。"""
@@ -813,10 +934,19 @@ class Trainer:
         ckpt_file = os.path.join(ckpt_path, "trainer_state.pt")
         checkpoint = torch.load(ckpt_file, map_location=self.device, weights_only=False)
 
+        if checkpoint.get("step_unit") != "optimizer_update":
+            raise ValueError(
+                "该 checkpoint 来自旧版训练代码，global_step 是 micro-batch 计数，"
+                "且旧 loss 存在重复 shift。为避免错误恢复，请使用修复后的代码重新训练。"
+            )
+
         self.raw_model.load_state_dict(checkpoint["model_state_dict"])
         self.optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
         self.scaler.load_state_dict(checkpoint["scaler_state_dict"])
         self.global_step = checkpoint["global_step"]
+        self.micro_step = checkpoint.get("micro_step", 0)
+        self._micro_steps_in_update = 0
+        self._accumulated_loss = None
         self.tokens_processed = checkpoint["tokens_processed"]
         self.best_val_loss = checkpoint.get("best_val_loss", float("inf"))
 
@@ -826,7 +956,7 @@ class Trainer:
     # ── 保存最终模型 ────────────────────────────────────────────────────
 
     def save_final_model(self):
-        """保存最终的完整模型 (HuggingFace 兼容格式)。
+        """保存最终的完整模型 (HuggingFace 风格格式)。
         
         输出目录 output/final_model/ 包含:
           config.json, model.safetensors, generation_config.json,
@@ -895,7 +1025,8 @@ A decoder-only transformer language model pre-trained from scratch.
 ## Training
 
 - Tokens processed: {self.tokens_processed:,}
-- Training steps: {self.global_step:,}
+- Optimizer updates: {self.global_step:,}
+- Micro-batches: {self.micro_step:,}
 - Precision: {self.config.dtype}
 """
         with open(os.path.join(output_dir, "README.md"), "w", encoding="utf-8") as f:

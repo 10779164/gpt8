@@ -8,12 +8,12 @@
 # ── 数据路径 ──
 # train_data_path: "data/train.bin"
 # val_data_path: "data/val.bin"
-train_data_path: "data/train_split.txt"
-val_data_path: "data/val_split.txt"
+train_data_path: "data/train_split.jsonl"
+val_data_path: "data/val_split.jsonl"
 tokenizer_path: "tokenizer_output"
 
 # ── 模型配置 ──
-model_config: "base"       # mini (~50M) / small (~470M) / base (~1.3B) / large (~7B)
+model_config: "base"       # mini (~56M) / small (~344M) / base (~1.1B) / large (~5.9B)
 vocab_size: 32000
 max_seq_len: 4096
 

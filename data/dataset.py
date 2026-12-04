@@ -216,7 +216,7 @@ class PretrainDataset(Dataset):
       支持通过 stride 参数控制滑动窗口步长 (默认无重叠)。
       
       input_ids = tokens[i : i + seq_len]
-      labels    = tokens[i+1 : i + seq_len + 1]  (shifted by 1)
+      labels    = input_ids  (模型内部执行 next-token shift)
 
     Args:
         data_path: 预分词二进制文件路径 (.bin)
@@ -255,9 +255,8 @@ class PretrainDataset(Dataset):
             shape=(self.num_tokens,),
         )
 
-        # 计算可用样本数
-        # 每个样本需要 seq_len + 1 个 token (+1 是因为 labels 需要右移一位)
-        self.num_samples = max(0, (self.num_tokens - seq_len - 1) // self.stride + 1)
+        # 模型内部会对 logits/labels 做一次 next-token shift，因此这里只切 seq_len。
+        self.num_samples = max(0, (self.num_tokens - seq_len) // self.stride + 1)
         print(f"[Dataset] Loaded {self.num_tokens} tokens, {self.num_samples} samples (seq_len={seq_len})")
 
     def __len__(self) -> int:
@@ -269,7 +268,8 @@ class PretrainDataset(Dataset):
         
         每个样本包含:
           - input_ids: 输入 token 序列 (seq_len,)
-          - labels:    目标 token 序列 (seq_len,)，即 input_ids 右移一位
+          - labels:    目标 token 序列 (seq_len,)，与 input_ids 相同
+                       模型会在 forward 中统一执行一次 causal shift
         
         Args:
             idx: 样本索引
@@ -278,14 +278,14 @@ class PretrainDataset(Dataset):
             包含 input_ids 和 labels 的字典
         """
         start = idx * self.stride
-        end = start + self.seq_len + 1  # +1 因为 labels 是 input_ids 的 shift
+        end = start + self.seq_len
 
         # 确保不越界
         end = min(end, self.num_tokens)
         chunk = self.data[start:end].astype(np.int64)
 
-        input_ids = torch.from_numpy(chunk[:-1])  # [t0, t1, ..., t_{n-1}]
-        labels = torch.from_numpy(chunk[1:])       # [t1, t2, ..., t_n]
+        input_ids = torch.from_numpy(chunk)
+        labels = input_ids.clone()
 
         # 如果最后一个样本不足 seq_len，用 padding 补齐
         if len(input_ids) < self.seq_len:
@@ -354,9 +354,9 @@ class TextDataset(Dataset):
                         all_tokens.extend(tokens)
                         all_tokens.append(tokenizer.eos_token_id)
 
-        # 按固定长度切分为样本
-        for i in range(0, len(all_tokens) - seq_len, seq_len):
-            chunk = all_tokens[i : i + seq_len + 1]
+        # 按固定长度切分为样本；labels 保持未移位，避免模型内部二次 shift。
+        for i in range(0, len(all_tokens) - seq_len + 1, seq_len):
+            chunk = all_tokens[i : i + seq_len]
             self.samples.append(torch.tensor(chunk, dtype=torch.long))
 
         print(f"[TextDataset] {len(all_tokens)} tokens → {len(self.samples)} samples")
@@ -367,8 +367,8 @@ class TextDataset(Dataset):
     def __getitem__(self, idx: int) -> Dict[str, torch.Tensor]:
         chunk = self.samples[idx]
         return {
-            "input_ids": chunk[:-1],
-            "labels": chunk[1:],
+            "input_ids": chunk,
+            "labels": chunk.clone(),
         }
 
 
@@ -406,6 +406,12 @@ class StreamingTextDataset(IterableDataset):
     ):
         if isinstance(file_paths, str):
             file_paths = [file_paths]
+        for fp in file_paths:
+            if not os.path.exists(fp):
+                raise FileNotFoundError(
+                    f"Raw data file not found: '{fp}'. "
+                    f"请先运行 scripts/prepare_data.py 生成切分文件，或通过 --train_data_path 指定正确的原始文本/JSONL文件路径。"
+                )
         self.file_paths = file_paths
         self.tokenizer = tokenizer
         self.seq_len = seq_len
@@ -483,14 +489,14 @@ class StreamingTextDataset(IterableDataset):
                     token_buffer.extend(tokens)
                     token_buffer.append(eos_id)
 
-                # 当缓冲区达到 seq_len + 1 时，切出一个完整样本
+                # 多保留一个 token 作为下一窗口的衔接边界。
                 while len(token_buffer) >= self.seq_len + 1:
                     chunk = token_buffer[: self.seq_len + 1]
                     del token_buffer[: self.seq_len]
                     chunk_tensor = torch.tensor(chunk, dtype=torch.long)
                     yield {
                         "input_ids": chunk_tensor[:-1],
-                        "labels": chunk_tensor[1:],
+                        "labels": chunk_tensor[:-1].clone(),
                     }
 
 
