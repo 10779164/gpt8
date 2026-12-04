@@ -1,0 +1,41 @@
+# GPT Mini 配置 (~50M 参数) —— 用于快速调试和验证
+# Usage: python train.py --config configs/pretrain_mini.yaml
+
+# train_data_path: "data/train.bin"
+# val_data_path: "data/val.bin"
+train_data_path: "data/train_split.txt"
+val_data_path: "data/val_split.txt"
+tokenizer_path: "tokenizer_output"
+
+model_config: "mini"
+vocab_size: 32000
+max_seq_len: 2048
+
+# 针对 16GB 显存优化: 减小单步 micro-batch 并通过梯度累积保持有效 batch=32
+batch_size: 4
+gradient_accumulation_steps: 8
+max_steps: 10000
+
+learning_rate: 5.0e-4
+min_learning_rate: 5.0e-5
+weight_decay: 0.1
+beta1: 0.9
+beta2: 0.95
+max_grad_norm: 1.0
+
+warmup_steps: 500
+lr_scheduler: "cosine"
+
+dtype: "bfloat16"
+compile_model: false
+gradient_checkpointing: true
+
+output_dir: "output_mini"
+save_steps: 2000
+save_total_limit: 3
+eval_steps: 500
+log_steps: 10
+logging_dir: "logs_mini"
+use_wandb: false
+
+seed: 42
