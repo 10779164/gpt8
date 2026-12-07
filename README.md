@@ -44,91 +44,243 @@ flowchart LR
 
 ### 2. 模型内部架构 (model/model.py)
 
-本项目实现的是 **Decoder-Only、自回归、因果语言模型**。完整模型由 Token
-Embedding、`N` 个 `GPTDecoderLayer`、Final RMSNorm 和 LM Head 组成；训练时
-使用 Next-Token Prediction 与分块 Cross-Entropy，推理时使用 RoPE 和 KV Cache。
+本项目实现的是 **Decoder-Only、自回归、因果语言模型**。顶层类
+`GPTForCausalLM` 由 `GPTModel` 和独立的 LM Head 组成；`GPTModel` 又由 Token
+Embedding、`N` 个 `GPTDecoderLayer` 和 Final RMSNorm 组成。每一层使用
+Pre-RMSNorm、GQA、RoPE 和 SwiGLU。
+
+#### 整体结构
 
 ```mermaid
-flowchart TD
-    IN["Input IDs<br/>(B, S)"]
-    EMB["Token Embedding<br/>nn.Embedding(V, D)"]
-    STACK["GPTDecoderLayer × N<br/>Pre-RMSNorm + Residual"]
-    NORM["Final RMSNorm"]
-    HIDDEN["Contextual Hidden States<br/>(B, S, D)"]
-    HEAD["LM Head<br/>nn.Linear(D, V), bias=False"]
-    LOGITS["Logits<br/>(B, S, V)"]
+flowchart TB
+    IN["input_ids<br/>(B, S)"]
 
-    IN --> EMB --> STACK --> NORM --> HIDDEN
-    HIDDEN --> HEAD --> LOGITS
+    subgraph BASE["GPTModel"]
+        EMB["Token Embedding<br/>nn.Embedding(V, D)"]
+        L0["GPTDecoderLayer 0<br/>Pre-RMSNorm + GQA/RoPE + SwiGLU"]
+        ELL["..."]
+        LN["GPTDecoderLayer N-1"]
+        FINAL_NORM["Final RMSNorm<br/>RMSNorm(D)"]
+        HIDDEN["last_hidden_state<br/>(B, S, D)"]
 
-    HIDDEN --> TRAIN["训练分支<br/>return_logits=False"]
-    LOGITS --> INFER["推理分支<br/>Autoregressive Generate"]
-
-    subgraph TrainPath["训练显存优化"]
-        TRAIN --> CHUNK["Chunked LM Head + Shift CE<br/>避免构造完整巨型 Logits"]
-        CHUNK --> NTP["Next-Token Prediction Loss"]
+        EMB --> L0 --> ELL --> LN --> FINAL_NORM --> HIDDEN
     end
 
-    subgraph InferPath["逐 token 推理"]
-        INFER --> KVC["N 层 KV Cache<br/>(B, H_kv, S_past, D_head)"]
-        KVC --> SAMPLE["Temperature / Top-K / Top-P<br/>Repetition Penalty"]
-        SAMPLE --> NEXT["Next Token"]
-        NEXT -.->|"append token, reuse KV Cache"| IN
+    subgraph FULL["GPTForCausalLM"]
+        MODE{"前向模式"}
+        CHUNK["Shift + 分块 LM Head<br/>逐块计算 Cross-Entropy"]
+        LOSS["Next-Token Prediction Loss"]
+        HEAD["LM Head<br/>nn.Linear(D, V, bias=False)"]
+        LOGITS["logits<br/>(B, S, V)"]
+        FULL_LOSS["Shift + 完整 Cross-Entropy"]
+        GENERATE["Autoregressive Generate<br/>Prefill + KV Cache Decode"]
+
+        MODE -->|"labels 存在且<br/>return_logits=False"| CHUNK --> LOSS
+        MODE -->|"其他前向路径"| HEAD --> LOGITS
+        LOGITS -->|"labels 存在"| FULL_LOSS
+        LOGITS --> GENERATE
     end
+
+    IN --> EMB
+    HIDDEN --> MODE
 ```
 
-#### Decoder Block 内部结构
+Mini 配置的实际结构参数如下：
 
-每个 `GPTDecoderLayer` 包含一个因果自注意力子层和一个 SwiGLU 前馈网络子层，
-两个子层都采用 **Pre-Norm + 残差连接**：
+| 参数 | 符号 | Mini 实际值 | 说明 |
+|---|---:|---:|---|
+| 词表大小 | `V` | `32,000` | BPE 词表，包含特殊 token |
+| 隐藏维度 | `D` | `512` | `hidden_size` |
+| 前馈中间维度 | `F` | `1,376` | `intermediate_size`，不是 `4D` |
+| Decoder Block 数 | `N` | `8` | `num_hidden_layers` |
+| Query 头数 | `H_q` | `8` | `num_attention_heads` |
+| KV 头数 | `H_kv` | `4` | `num_key_value_heads` |
+| 单头维度 | `D_head` | `64` | `D / H_q = 512 / 8` |
+| GQA 分组大小 | `H_q / H_kv` | `2` | 每 2 个 Q 头共享 1 组 K/V |
+| 上下文长度 | `S_max` | `2,048` | `max_position_embeddings` |
+| RoPE base | `rope_theta` | `500,000` | 采用 split-half 旋转 |
+| Dropout | `p` | `0.0` | Attention 和 MLP Dropout 均为 0 |
+| 权重共享 | `tie_word_embeddings` | `false` | Embedding 与 LM Head 独立 |
+| 总参数量 | - | `55,976,448` | 按当前 `bias=False` 结构计算 |
+
+图中统一维度含义：`B` 为 micro-batch size，`S` 为当前输入序列长度，`D` 为
+`hidden_size`，`F` 为 `intermediate_size`，`V` 为词表大小，`H_q` 为 Query
+头数，`H_kv` 为 Key/Value 头数，`D_head = D / H_q`。
+
+#### Decoder Block
+
+每个 `GPTDecoderLayer` 严格采用两次 **Pre-Norm + 残差连接**。注意第二次
+归一化使用名为 `post_attention_layernorm` 的模块，但位置在 MLP 之前，并不是
+Post-Norm：
 
 ```mermaid
 flowchart TD
     X["输入 x<br/>(B, S, D)"]
-    N1["RMSNorm<br/>(B, S, D)"]
-    QKV["Q/K/V Projection<br/>no bias"]
-    ROPE["RoPE<br/>仅旋转 Q 与 K"]
-    CACHE["可选 KV Cache<br/>拼接历史 K/V"]
-    GQA["GQA<br/>重复 KV 组以匹配 Q 头"]
-    ATTN["Causal Attention<br/>SDPA / 手动 Softmax"]
-    O["Output Projection<br/>(B, S, D)"]
-    R1["Residual Add<br/>x = x + Attention(RMSNorm(x))"]
-    N2["RMSNorm<br/>(B, S, D)"]
-    GATE["Gate Projection<br/>D → F"]
-    UP["Up Projection<br/>D → F"]
-    SILU["SiLU(gate)"]
-    MUL["Element-wise Multiply<br/>(B, S, F)"]
-    DOWN["Down Projection<br/>F → D"]
-    R2["Residual Add<br/>x = x + SwiGLU_MLP(RMSNorm(x))"]
+    N1["input_layernorm<br/>RMSNorm(D)"]
+    ATTN["GPTAttention<br/>GQA + RoPE + KV Cache"]
+    ADD1["+"]
+    N2["post_attention_layernorm<br/>RMSNorm(D)"]
+    MLP["GPTMLP<br/>SwiGLU"]
+    ADD2["+"]
     OUT["输出 x'<br/>(B, S, D)"]
 
-    X --> N1 --> QKV
-    QKV --> ROPE --> CACHE --> GQA --> ATTN --> O --> R1
-    X --> R1 --> N2
-    N2 --> GATE --> SILU --> MUL
-    N2 --> UP --> MUL
-    MUL --> DOWN --> R2
-    R1 --> R2 --> OUT
+    X --> N1 --> ATTN --> ADD1
+    X -.->|"residual"| ADD1
+    ADD1 --> N2 --> MLP --> ADD2
+    ADD1 -.->|"residual"| ADD2
+    ADD2 --> OUT
 ```
 
-图中维度含义：`B` 为 micro-batch size，`S` 为序列长度，`D` 为
-`hidden_size`，`F` 为 `intermediate_size`，`V` 为词表大小，`H_q` 为 Query
-头数，`H_kv` 为 Key/Value 头数，`D_head = D / H_q`。
+对应的代码数据流为：
+
+```text
+h = input_layernorm(x)
+h = self_attn(h, position_ids, mask, past_kv, use_cache)
+x = x + h
+
+h = post_attention_layernorm(x)
+h = mlp(h)
+x = x + h
+```
+
+训练且 `gradient_checkpointing=True` 时，`GPTModel` 会以整个 Decoder Layer
+为单位调用 `torch.utils.checkpoint.checkpoint(..., use_reentrant=False)`。
+
+#### Attention 子层
+
+所有 Q/K/V/O 投影均为 `bias=False`。RoPE 只作用于 Q 和 K，不作用于 V。
+KV Cache 在 GQA 展开之前保存，因此缓存维度仍为 `H_kv`：
+
+```mermaid
+flowchart TB
+    H["hidden_states<br/>(B, S, D)"]
+    QP["q_proj<br/>D → H_q × D_head"]
+    KP["k_proj<br/>D → H_kv × D_head"]
+    VP["v_proj<br/>D → H_kv × D_head"]
+    Q["Q<br/>(B, H_q, S, D_head)"]
+    K["K<br/>(B, H_kv, S, D_head)"]
+    V["V<br/>(B, H_kv, S, D_head)"]
+    ROPE["RoPE<br/>仅作用于 Q 与 K"]
+    RQ["rotated Q<br/>(B, H_q, S, D_head)"]
+    RK["rotated K<br/>(B, H_kv, S, D_head)"]
+    PAST["past_key_value<br/>(B, H_kv, S_past, D_head)"]
+    CATK["拼接历史 K"]
+    CATV["拼接历史 V"]
+    CACHE["new past_key_value<br/>在 GQA 展开前保存"]
+    REPK["repeat_kv<br/>H_kv → H_q"]
+    REPV["repeat_kv<br/>H_kv → H_q"]
+    MASK["Causal Mask / Padding Mask<br/>KV Cache Decode 时不重复完整 Mask"]
+    CORE["Attention Core<br/>PyTorch SDPA 或手动 Softmax"]
+    MERGE["合并所有头<br/>(B, S, H_q × D_head)"]
+    OP["o_proj<br/>H_q × D_head → D"]
+    OUT["attention output<br/>(B, S, D)"]
+
+    H --> QP --> Q --> ROPE
+    H --> KP --> K --> ROPE
+    H --> VP --> V
+    ROPE --> RQ
+    ROPE --> RK
+    RK --> CATK
+    V --> CATV
+    PAST --> CATK
+    PAST --> CATV
+    CATK --> CACHE
+    CATV --> CACHE
+    CATK --> REPK
+    CATV --> REPV
+    RQ --> CORE
+    REPK --> CORE
+    REPV --> CORE
+    MASK --> CORE
+    CORE --> MERGE --> OP --> OUT
+```
+
+实现细节：
+
+- `use_flash_attention=True` 时调用
+  `F.scaled_dot_product_attention`；底层选用 Flash Attention、
+  Memory-Efficient Attention 还是普通实现，由 PyTorch、dtype 和 GPU 决定。
+- 无 padding 且无历史 KV Cache 时，SDPA 通过 `is_causal=True` 构造因果注意力。
+- 有 padding 时，`GPTModel` 将 causal mask 与 padding mask 相加后传给 SDPA。
+- 手动分支使用 FP32 计算 Softmax，再转换回 Q 的 dtype。
+- Prefill 阶段输入完整 prompt；Decode 阶段每层只输入最后一个 token，并复用
+  历史 K/V。
+
+#### SwiGLU 前馈网络
+
+`GPTMLP` 使用两个并行升维投影和一个降维投影，计算式为
+`(SiLU(xW_gate) ⊙ xW_up)W_down`：
+
+```mermaid
+flowchart LR
+    X["x<br/>(B, S, D)"]
+    GATE["gate_proj<br/>D → F"]
+    UP["up_proj<br/>D → F"]
+    SILU["SiLU"]
+    MUL["逐元素相乘<br/>(B, S, F)"]
+    DOWN["down_proj<br/>F → D"]
+    DROP["Dropout<br/>Mini: p=0"]
+    OUT["MLP output<br/>(B, S, D)"]
+
+    X --> GATE --> SILU --> MUL
+    X --> UP --> MUL
+    MUL --> DOWN --> DROP --> OUT
+```
+
+`gate_proj`、`up_proj` 和 `down_proj` 均无 bias。Mini 配置中
+`F = 1,376`，约为 `8D/3 = 1,365.3` 后按常用硬件友好维度取整。
+
+#### 训练与生成路径
+
+训练时，`labels` 与 `input_ids` 在数据层保持对齐，因果移位只在模型内部执行：
+
+```text
+hidden[:, :-1]        预测        labels[:, 1:]
+```
+
+当 `labels != None` 且 `return_logits=False` 时，`_chunked_cross_entropy()`
+先把全部待预测 hidden states 展平，然后每次只为 `loss_chunk_size` 个 token
+构造 LM Head logits 并累加损失。这样可以避免一次性分配完整的
+`(B, S, V)` logits 和 FP32 Softmax 临时缓冲区；有效 token 通过
+`labels != -100` 统计。
+
+生成使用 `GPTForCausalLM.generate()`：
+
+```text
+Prefill: input = prompt,            past_key_values = None
+Decode:  input = 上一个生成 token,   each layer reuses past_key_value
+采样:    repetition penalty → temperature → top-k → top-p → multinomial
+停止:    batch 内所有序列都生成 EOS，或达到 max_new_tokens
+```
+
+#### 类与代码位置
+
+| 类 | 代码位置 | 职责 |
+|---|---|---|
+| `RMSNorm` | `model/model.py` | FP32 计算 RMS，再乘可学习权重并恢复输入 dtype |
+| `RotaryEmbedding` | `model/model.py` | 预计算并动态扩展 RoPE cos/sin 缓存，无学习参数 |
+| `GPTAttention` | `model/model.py` | Q/K/V 投影、RoPE、KV Cache、GQA、因果注意力、O 投影 |
+| `GPTMLP` | `model/model.py` | SwiGLU 前馈网络 |
+| `GPTDecoderLayer` | `model/model.py` | 两次 Pre-RMSNorm、Attention 与 SwiGLU 的残差连接 |
+| `GPTModel` | `model/model.py` | Embedding、N 层堆叠、position IDs、mask、Final RMSNorm |
+| `GPTForCausalLM` | `model/model.py` | LM Head、完整/分块损失、自回归生成与持久化 |
 
 #### 组件与维度
 
 | 组件 | 实现 | 数量 / 维度 | 说明 |
 |---|---|---:|---|
 | Token Embedding | `nn.Embedding(V, D)` | `V × D` | 不额外加入绝对位置向量 |
-| Decoder Block | `GPTDecoderLayer` | 每个预设为 `N` 层 | Pre-Norm、因果注意力、SwiGLU |
-| RMSNorm | `RMSNorm` | 每层 2 个 + 最终 1 个 | `eps = 1e-5` |
+| Decoder Block | `GPTDecoderLayer` | `N` 层 | Pre-Norm、GQA、RoPE、SwiGLU |
+| RMSNorm | `RMSNorm` | 每层 2 个 + 最终 1 个 | 只有可学习 weight，无 bias |
+| RotaryEmbedding | `RotaryEmbedding(D_head)` | 每层 1 个实例 | cos/sin 为 non-persistent buffer，无参数 |
 | Q Projection | `nn.Linear(D, D, bias=False)` | `D × D` | 输出 `H_q × D_head` |
-| K / V Projection | `nn.Linear(..., bias=False)` | 各 `D × (H_kv × D_head)` | GQA 降低 K/V 大小与 KV Cache |
-| Attention Output | `nn.Linear(..., bias=False)` | `D × D` | 多头输出合并后投影 |
+| K Projection | `nn.Linear(D, H_kv × D_head, bias=False)` | `D × (H_kv × D_head)` | GQA 缩小 K/V 维度 |
+| V Projection | `nn.Linear(D, H_kv × D_head, bias=False)` | `D × (H_kv × D_head)` | 不使用 RoPE |
+| Attention Output | `nn.Linear(D, D, bias=False)` | `D × D` | 合并所有头后投影 |
 | SwiGLU Gate / Up | `nn.Linear(D, F, bias=False)` | 各 `D × F` | `SiLU(gate) ⊙ up` |
 | SwiGLU Down | `nn.Linear(F, D, bias=False)` | `F × D` | 回到 `hidden_size` |
 | Final RMSNorm | `RMSNorm(D)` | `D` | 最后一层输出归一化 |
-| LM Head | `nn.Linear(D, V, bias=False)` | `D × V` | 与输入 Embedding 权重不共享 |
+| LM Head | `nn.Linear(D, V, bias=False)` | `D × V` | 默认不与输入 Embedding 共享 |
 
 #### 张量 Shape 变化
 
@@ -136,9 +288,9 @@ flowchart TD
 input_ids                         (B, S)
   → token embedding               (B, S, D)
   → N × Decoder Block             (B, S, D)
-  → final RMSNorm                (B, S, D)
-  → hidden states                (B, S, D)
-  → LM Head                      (B, S, V)
+  → final RMSNorm                 (B, S, D)
+  → hidden states                 (B, S, D)
+  → LM Head                       (B, S, V)
 ```
 
 单个注意力子层的内部 shape：
@@ -147,7 +299,9 @@ input_ids                         (B, S)
 hidden_states                    (B, S, D)
 Q                               (B, H_q, S, D_head)
 K / V                           (B, H_kv, S, D_head)
-K / V after GQA repeat           (B, H_q, S, D_head)
+K / V after cache concat        (B, H_kv, S_total, D_head)
+KV Cache                        (B, H_kv, S_total, D_head)
+K / V after GQA repeat          (B, H_q, S_total, D_head)
 attention output                 (B, S, D)
 ```
 
@@ -159,10 +313,6 @@ gate / up                       (B, S, F)
 SiLU(gate) * up                 (B, S, F)
 down projection                 (B, S, D)
 ```
-
-DDP 训练和分块损失路径中，单次前向的总体计算量不变，但不会一次性为全部
-`B × S` 个位置分配 `(B, S, V)` Logits，而是每次只为 `loss_chunk_size` 个 token
-构造 LM Head 输出并计算交叉熵。
 
 #### 参数量公式
 
