@@ -1,0 +1,8 @@
+[Tokenizer] Training BPE tokenizer with vocab_size=32000 ...
+[Tokenizer] Input files: ['/data/dataset/pretrain_t2t_mini.jsonl']
+[Tokenizer] Sampling up to 256 MB with 256 stratified chunks per file
+
+
+
+[Tokenizer] Training completed. Vocab size: 32000
+[Tokenizer] Saved to /root/gpt8/tokenizer_output_t2t_mini

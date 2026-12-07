@@ -1,0 +1,30 @@
+{
+  "model_path": "output_mini/final_model",
+  "created_at": "2026-12-07T01:59:12",
+  "decoding": {
+    "max_new_tokens": 32,
+    "temperature": 0.0,
+    "top_k": 50,
+    "top_p": 0.9,
+    "repetition_penalty": 1.05,
+    "stop_at_role": true
+  },
+  "messages": [
+    {
+      "role": "user",
+      "content": "你好，请简单介绍你自己。"
+    },
+    {
+      "role": "assistant",
+      "content": "我是一名AI助手,可以回答你的问题,提供有用的信息和建议。"
+    },
+    {
+      "role": "user",
+      "content": "我叫小周，请记住我的名字。"
+    },
+    {
+      "role": "assistant",
+      "content": "好的,我可以帮助你。请告诉我你的姓名、年龄和兴趣爱好。"
+    }
+  ]
+}

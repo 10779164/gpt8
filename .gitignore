@@ -1,0 +1,6 @@
+# Python bytecode
+__pycache__/
+*.py[cod]
+
+# Large generated datasets are kept locally, not in GitHub
+/data/train_split.jsonl

@@ -30,6 +30,7 @@ flowchart LR
         C1["final_model/<br/>(HuggingFace 风格格式)"]
         C2["文本生成<br/>(generate.py)"]
         C3["HF 格式导出<br/>(scripts/export_hf.py)"]
+        C4["vLLM OpenAI API<br/>(scripts/export_vllm.py)"]
     end
 
     A5 --> B1
@@ -38,6 +39,7 @@ flowchart LR
     B3 --> C1
     C1 --> C2
     C1 --> C3
+    C1 --> C4
 ```
 
 ### 2. 模型内部架构 (model/model.py)
@@ -236,6 +238,7 @@ gpt8/
 ├── scripts/
 │   ├── prepare_data.py         # 数据预处理脚本
 │   ├── export_hf.py            # HuggingFace 格式导出
+│   ├── export_vllm.py          # 导出 vLLM 原生 Llama 兼容权重
 │   └── convert_checkpoint.py   # Checkpoint 转换
 ├── tests/
 │   └── test_training_correctness.py  # loss / shift / norm / dataset 回归测试
@@ -330,13 +333,264 @@ python generate.py --model_path output/final_model --prompt "从前有一座山"
 python generate.py --model_path output/final_model --interactive
 ```
 
-### 5. 导出 HuggingFace 格式
+### 5. 对话能力评测
+
+当前 checkpoint 是**预训练基座模型**，没有经过 SFT 或偏好对齐，也没有官方
+chat template。`scripts/evaluate_chat.py` 使用与预训练文本相近的纯文本格式
+构造对话，用来诊断模型的续写、指令遵循、多轮记忆、安全拒答和停止行为：
+
+```text
+用户：你好，请介绍一下你自己。
+助手：...
+用户：你刚才说了什么？
+助手：
+```
+
+在 `gpu-01` 上运行内置的 12 项测试：
+
+```bash
+cd /root/gpt8
+source /root/venv/gpt6-gxr/bin/activate
+
+python scripts/evaluate_chat.py \
+    --model_path output_mini/final_model \
+    --output_dir eval_results/chat_final \
+    --device cuda \
+    --max_new_tokens 96 \
+    --temperature 0 \
+    --repetition_penalty 1.05
+```
+
+使用自定义 JSONL 用例：
+
+```bash
+python scripts/evaluate_chat.py \
+    --model_path output_mini/final_model \
+    --cases scripts/chat_eval_cases.jsonl \
+    --output_dir eval_results/chat_custom \
+    --device cuda \
+    --temperature 0
+```
+
+`scripts/chat_eval_cases.jsonl` 中每一行是一个用例，可以配置单轮或多轮、
+期望关键词、禁止词和最大回答字符数：
+
+```json
+{"id":"memory","category":"multi_turn","turns":[{"user":"我叫小李，我最喜欢蓝色。","keywords":[]},{"user":"我叫什么？喜欢什么颜色？","keywords":["小李","蓝色"]}]}
+```
+
+脚本默认在生成到下一轮 `用户：`、`助手：`、`AI:` 或 `MOSS:` 等角色标记时截断，
+同时把完整续写保存到 `predictions.jsonl` 的 `raw_response` 字段。若需要观察模型
+原始的越界续写，可以增加 `--no_stop_at_role`。
+
+输出文件：
+
+- `eval_results/chat_final/report.md`：自动指标、人工评分表和逐轮对话记录
+- `eval_results/chat_final/predictions.jsonl`：完整结构化结果，包含原始输出
+
+自动指标包括关键词命中、禁止词命中、空回复、长度违规、字符重复率、角色边界
+截断次数和 EOS 生成次数。关键词命中只能作为粗略信号，开放式回答仍应按
+`report.md` 中的正确性、连贯性和指令遵循列人工评分。
+
+#### 交互式对话测试
+
+`scripts/chat_interactive.py` 会持续保留用户和助手历史，使用
+`用户：/助手：` 模板进行多轮测试：
+
+```bash
+cd /root/gpt8
+source /root/venv/gpt6-gxr/bin/activate
+
+python scripts/chat_interactive.py \
+    --model_path output_mini/final_model \
+    --device cuda \
+    --max_new_tokens 96 \
+    --temperature 0 \
+    --repetition_penalty 1.05
+```
+
+进入交互界面后直接输入问题，常用命令：
+
+```text
+/help          显示所有命令
+/reset         清空多轮历史，开始新对话
+/history       查看当前模板和对话历史
+/raw           切换是否截断模型生成的下一轮角色内容
+/save [path]   把当前对话保存为 JSON
+/quit          退出
+```
+
+如果只想测试原始语言续写，可以使用项目原有的文本生成交互模式：
+
+```bash
+python generate.py \
+    --model_path output_mini/final_model \
+    --interactive \
+    --temperature 0.7
+```
+
+注意：`generate.py --interactive` 每次输入都是独立 prompt，不保留对话历史；
+测试多轮记忆、指代消解和纠错时应使用 `scripts/chat_interactive.py`。
+
+交互测试时应遵守以下规则，否则不同问题的结果会互相污染：
+
+- 每个独立问题先执行 `/reset`，只让当前问题进入模型上下文。
+- 只有专门测试多轮记忆、指代消解或纠错时，才保留相关的前序轮次。
+- 脚本默认使用 `--temperature 0`，适合准确性对比；需要观察回答多样性时再改为 `0.7`。
+- 默认角色边界截断会避免模型伪造的下一轮对话进入历史；使用 `/raw` 后，
+  这些内容会保留，只适合诊断模型原始续写行为，不适合继续做正常多轮测试。
+
+### 6. 导出 HuggingFace 格式
 
 ```bash
 python scripts/export_hf.py \
     --model_path output/final_model \
     --output_dir output/hf_model \
     --model_name "GPT-1.1B"
+```
+
+### 7. 通过 vLLM 部署
+
+预训练产物不能直接 `vllm serve output/final_model`。vLLM 只加载已注册的
+模型架构，而当前 `config.json` 使用项目自定义的 `model_type: "gpt"` 和
+`architectures: ["GPTForCausalLM"]`，启动时会报：
+
+```text
+The checkpoint you are trying to load has model type `gpt`
+but Transformers does not recognize this architecture.
+```
+
+仅使用 `--trust-remote-code` 不能解决，因为项目没有提供 vLLM 可注册的建模
+代码。但模型张量本身已兼容 LLaMA：使用 RMSNorm、RoPE、GQA、SwiGLU，以及
+`model.layers.*`、`model.norm.weight`、`lm_head.weight` 等标准权重名称。
+因此导出**不改权重数值和张量名称**，只重新包装配置与 tokenizer：
+
+| 项目 | 原始格式 | 导出格式 | 原因 |
+|---|---|---|---|
+| 模型架构 | `GPTForCausalLM` | `LlamaForCausalLM` | 使用 vLLM 原生 Llama 后端 |
+| `model_type` | `gpt` | `llama` | 让 Transformers/vLLM 识别配置 |
+| Llama 配置字段 | 项目自定义字段 | 补充 `head_dim`、`attention_bias=False`、`mlp_bias=False` 等 | 完整描述 Llama 结构 |
+| 权重 | 项目保存的 state dict | 同值重新写入 `model.safetensors` | 不需要做架构或数值转换 |
+| Tokenizer | `model_type: gpt` | `model_type: llama` | 避免按未知架构解析 tokenizer |
+| 上下文长度 | 可能为 4096 | `max_position_embeddings`，当前为 2048 | 与实际训练上下文一致 |
+| 特殊 Token | 自动插入 BOS/EOS | 关闭自动注入并移除 `post_processor` | 训练时使用 `add_special_tokens=False` |
+
+训练数据只在文档边界追加 EOS。如果 vLLM prompt 自动插入 BOS/EOS，会从错误
+的上下文开始生成。`scripts/export_vllm.py` 还会生成 `generation_config.json`
+和权重索引，并复制 `special_tokens_map.json` 等 tokenizer 文件。该步骤是
+**模型格式适配**，不是重新训练或权重转换。
+
+vLLM 依赖的 PyTorch/CUDA 版本可能与训练环境不同，建议使用独立虚拟环境，
+不要直接安装到训练环境中：
+
+```bash
+python -m venv /root/venv/vllm
+source /root/venv/vllm/bin/activate
+python -m pip install --upgrade pip
+pip install vllm==0.34.0
+```
+
+先在训练环境中导出模型：
+
+```bash
+cd /root/gpt8
+source /root/venv/gpt6-gxr/bin/activate
+
+python scripts/export_vllm.py \
+    --model_path output_mini/final_model \
+    --output_dir output_mini/final_model_vllm
+```
+
+导出目录包含：
+
+```text
+output_mini/final_model_vllm/
+├── config.json
+├── generation_config.json
+├── model.safetensors
+├── model.safetensors.index.json
+├── tokenizer.json
+├── tokenizer_config.json
+└── special_tokens_map.json
+```
+
+在 `gpu-01` 上后台启动 OpenAI 兼容服务：
+
+```bash
+cd /root/gpt8
+
+nohup /root/venv/vllm/bin/vllm serve output_mini/final_model_vllm \
+    --served-model-name gpt8-mini \
+    --host 127.0.0.1 \
+    --port 8000 \
+    --dtype bfloat16 \
+    --max-model-len 2048 \
+    --gpu-memory-utilization 0.85 \
+    --enforce-eager \
+    --disable-flashinfer-autotune \
+    > output_mini/vllm_server.log 2>&1 < /dev/null &
+
+echo $! > output_mini/vllm_server.pid
+```
+
+`--enforce-eager --disable-flashinfer-autotune` 用于避免部分新架构显卡在
+首次启动时长时间停留在 CUDA Graph/FlashInfer 自动调优阶段。支持默认编译
+后端的 GPU 可以移除这两个参数以获得更高吞吐；也可以加 `--tensor-parallel-size`
+做多卡张量并行。
+
+检查服务和日志：
+
+```bash
+curl http://127.0.0.1:8000/v1/models
+tail -f output_mini/vllm_server.log
+```
+
+当前模型是**预训练 base model**，没有 SFT、chat template 或偏好对齐，
+应调用 `/v1/completions`，不要调用 `/v1/chat/completions`。提示词应使用
+预训练语料中的纯文本角色格式：
+
+```bash
+curl -s http://127.0.0.1:8000/v1/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "gpt8-mini",
+    "prompt": "用户：中国的首都是哪里？请直接回答。\n助手：",
+    "max_tokens": 32,
+    "temperature": 0,
+    "stop": ["\n用户：", "\n助手："]
+  }'
+```
+
+Python OpenAI Client 调用：
+
+```python
+from openai import OpenAI
+
+client = OpenAI(
+    base_url="http://127.0.0.1:8000/v1",
+    api_key="EMPTY",
+)
+
+response = client.completions.create(
+    model="gpt8-mini",
+    prompt="用户：你好，请简单介绍一下你自己。\n助手：",
+    max_tokens=64,
+    temperature=0,
+    stop=["\n用户：", "\n助手："],
+)
+print(response.choices[0].text)
+```
+
+服务默认只监听 `127.0.0.1`。如果从本机访问远端服务，可以建立 SSH 隧道：
+
+```bash
+ssh -L 8000:127.0.0.1:8000 root@gpu-01
+```
+
+停止服务：
+
+```bash
+kill "$(cat /root/gpt8/output_mini/vllm_server.pid)"
 ```
 
 ## 📦 训练输出产物

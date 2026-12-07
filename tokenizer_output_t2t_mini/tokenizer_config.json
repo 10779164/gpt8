@@ -1,0 +1,11 @@
+{
+  "tokenizer_class": "PreTrainedTokenizerFast",
+  "model_type": "gpt",
+  "bos_token": "<|begin_of_text|>",
+  "eos_token": "<|end_of_text|>",
+  "unk_token": "<|unk|>",
+  "pad_token": "<|pad|>",
+  "vocab_size": 32000,
+  "model_max_length": 4096,
+  "clean_up_tokenization_spaces": false
+}
