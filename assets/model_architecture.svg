@@ -1,0 +1,371 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="2200" height="1300" viewBox="0 0 2200 1300" role="img" aria-labelledby="title desc">
+  <title id="title">GPT-8 Mini Dense Decoder Architecture</title>
+  <desc id="desc">A decoder-only causal transformer with a 32000 token vocabulary, 512 hidden size, 8 decoder blocks, grouped query attention with 8 query heads and 4 key-value heads, rotary position embeddings, SwiGLU feed-forward layers, a final RMSNorm, and an untied 512 by 32000 language-model head.</desc>
+
+  <defs>
+    <linearGradient id="pageBg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#f8fafc"/>
+      <stop offset="1" stop-color="#eef3f8"/>
+    </linearGradient>
+    <filter id="shadow" x="-20%" y="-20%" width="140%" height="160%">
+      <feDropShadow dx="0" dy="7" stdDeviation="9" flood-color="#1f2937" flood-opacity="0.13"/>
+    </filter>
+    <filter id="softShadow" x="-20%" y="-20%" width="140%" height="160%">
+      <feDropShadow dx="0" dy="4" stdDeviation="5" flood-color="#1f2937" flood-opacity="0.10"/>
+    </filter>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#334155"/>
+    </marker>
+    <marker id="arrowMuted" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#64748b"/>
+    </marker>
+    <style>
+      text { font-family: "Segoe UI", "Noto Sans CJK SC", Arial, sans-serif; fill: #1f2937; }
+      .title { font-size: 38px; font-weight: 700; letter-spacing: -0.4px; }
+      .subtitle { font-size: 17px; fill: #536273; }
+      .panel-title { font-size: 22px; font-weight: 700; }
+      .panel-subtitle { font-size: 14px; fill: #64748b; }
+      .node-title { font-size: 19px; font-weight: 700; text-anchor: middle; }
+      .node-text { font-size: 15px; text-anchor: middle; fill: #334155; }
+      .node-small { font-size: 13px; text-anchor: middle; fill: #475569; }
+      .badge { font-size: 14px; font-weight: 600; text-anchor: middle; }
+      .caption { font-size: 13px; fill: #64748b; }
+      .tiny { font-size: 12px; fill: #64748b; }
+      .flow { fill: none; stroke: #334155; stroke-width: 2.6; stroke-linecap: round; stroke-linejoin: round; marker-end: url(#arrow); }
+      .flow-muted { fill: none; stroke: #64748b; stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; marker-end: url(#arrowMuted); }
+      .residual { fill: none; stroke: #64748b; stroke-width: 2.2; stroke-dasharray: 8 7; stroke-linecap: round; stroke-linejoin: round; marker-end: url(#arrowMuted); }
+      .bus { fill: none; stroke: #334155; stroke-width: 2.6; stroke-linecap: round; }
+      .node { stroke: #b8c4d4; stroke-width: 1.4; filter: url(#softShadow); }
+      .node-blue { fill: #b9d7eb; }
+      .node-yellow { fill: #ffe49a; }
+      .node-orange { fill: #f7a55a; }
+      .node-green { fill: #c9ebd4; }
+      .node-purple { fill: #ddcaf4; }
+      .node-gray { fill: #d8dde4; }
+      .node-pink { fill: #f5baba; }
+      .node-light { fill: #f8fafc; }
+      .node-pale { fill: #edf1f6; }
+    </style>
+  </defs>
+
+  <rect width="2200" height="1300" fill="url(#pageBg)"/>
+  <text x="64" y="58" class="title">GPT-8 Mini Dense Decoder Architecture</text>
+  <text x="66" y="89" class="subtitle">Current checkpoint: 55,976,448 parameters · Decoder-only causal Transformer · Tokenizer is a separate pipeline component</text>
+
+  <g aria-label="Architecture summary">
+    <rect x="1320" y="31" width="820" height="52" rx="16" fill="#ffffff" stroke="#d4dde8"/>
+    <text x="1360" y="63" class="badge">V = 32,000</text>
+    <line x1="1485" y1="42" x2="1485" y2="72" stroke="#d4dde8"/>
+    <text x="1540" y="63" class="badge">D = 512</text>
+    <line x1="1641" y1="42" x2="1641" y2="72" stroke="#d4dde8"/>
+    <text x="1710" y="63" class="badge">F = 1,376</text>
+    <line x1="1835" y1="42" x2="1835" y2="72" stroke="#d4dde8"/>
+    <text x="1890" y="63" class="badge">N = 8 blocks</text>
+    <line x1="2021" y1="42" x2="2021" y2="72" stroke="#d4dde8"/>
+    <text x="2082" y="63" class="badge">Smax = 2,048</text>
+  </g>
+
+  <!-- Left: end-to-end causal LM path -->
+  <g aria-label="End-to-end causal language model path">
+    <rect x="38" y="116" width="400" height="1134" rx="28" fill="#ffffff" stroke="#d7dee8" stroke-width="1.5" filter="url(#shadow)"/>
+    <text x="62" y="153" class="panel-title">Decoder-only LM</text>
+    <text x="62" y="176" class="panel-subtitle">Text → token IDs → hidden states → logits</text>
+
+    <rect x="88" y="181" width="300" height="54" rx="14" class="node node-orange"/>
+    <text x="238" y="205" class="node-title">Prompt / Corpus Text</text>
+    <text x="238" y="224" class="node-small">raw strings</text>
+
+    <rect x="88" y="266" width="300" height="58" rx="14" class="node node-yellow"/>
+    <text x="238" y="290" class="node-title">Tokenizer Encoder</text>
+    <text x="238" y="310" class="node-small">Byte-level BPE · 32K vocabulary</text>
+
+    <rect x="88" y="355" width="300" height="49" rx="12" class="node node-pale"/>
+    <text x="238" y="385" class="node-text">input_ids  (B, S)</text>
+
+    <rect x="88" y="435" width="300" height="72" rx="14" class="node node-blue"/>
+    <text x="238" y="463" class="node-title">Token Embedding</text>
+    <text x="238" y="487" class="node-small">V × D = 32,000 × 512</text>
+
+    <rect x="78" y="540" width="320" height="245" rx="18" fill="#f5effd" stroke="#9d72d4" stroke-width="2" stroke-dasharray="10 8"/>
+    <text x="238" y="570" class="node-title">Transformer Layer × 8</text>
+    <text x="238" y="592" class="node-small">GPTDecoderLayer, k = 0 … 7</text>
+    <g>
+      <rect x="108" y="609" width="260" height="12" rx="6" fill="#b79be0"/>
+      <rect x="108" y="627" width="260" height="12" rx="6" fill="#cbb9e9"/>
+      <rect x="108" y="645" width="260" height="12" rx="6" fill="#b79be0"/>
+      <rect x="108" y="663" width="260" height="12" rx="6" fill="#cbb9e9"/>
+      <rect x="108" y="681" width="260" height="12" rx="6" fill="#b79be0"/>
+      <rect x="108" y="699" width="260" height="12" rx="6" fill="#cbb9e9"/>
+      <rect x="108" y="717" width="260" height="12" rx="6" fill="#b79be0"/>
+      <rect x="108" y="735" width="260" height="12" rx="6" fill="#cbb9e9"/>
+    </g>
+    <text x="238" y="769" class="node-small">Pre-RMSNorm · GQA + RoPE · SwiGLU</text>
+
+    <rect x="88" y="820" width="300" height="58" rx="14" class="node node-gray"/>
+    <text x="238" y="844" class="node-title">Final RMSNorm</text>
+    <text x="238" y="864" class="node-small">RMSNorm(D) · eps = 1e-5</text>
+
+    <rect x="88" y="913" width="300" height="49" rx="12" class="node node-pale"/>
+    <text x="238" y="943" class="node-text">hidden_states  (B, S, 512)</text>
+
+    <rect x="88" y="997" width="300" height="66" rx="14" class="node node-blue"/>
+    <text x="238" y="1025" class="node-title">LM Head</text>
+    <text x="238" y="1048" class="node-small">Linear: D → V · 512 → 32,000 · no bias</text>
+
+    <rect x="88" y="1098" width="300" height="49" rx="12" class="node node-pale"/>
+    <text x="238" y="1128" class="node-text">logits  (B, S, 32,000)</text>
+
+    <rect x="78" y="1185" width="320" height="43" rx="12" fill="#fff8e8" stroke="#e8c878"/>
+    <text x="238" y="1205" class="node-small">Train: causal shift + chunked CE</text>
+    <text x="238" y="1220" class="node-small">Inference: sample → tokenizer decode</text>
+
+    <path class="flow" d="M238 235 V266"/>
+    <path class="flow" d="M238 324 V355"/>
+    <path class="flow" d="M238 404 V435"/>
+    <path class="flow" d="M238 507 V540"/>
+    <path class="flow" d="M238 785 V820"/>
+    <path class="flow" d="M238 878 V913"/>
+    <path class="flow" d="M238 962 V997"/>
+    <path class="flow" d="M238 1063 V1098"/>
+    <path class="flow" d="M238 1147 V1185"/>
+
+    <rect x="58" y="453" width="20" height="34" rx="10" fill="#5b8fb9"/>
+    <text x="68" y="475" style="font-size:12px;font-weight:700;text-anchor:middle;fill:#fff">D</text>
+  </g>
+
+  <!-- Middle: one decoder block -->
+  <g aria-label="One decoder block">
+    <rect x="468" y="116" width="402" height="1134" rx="28" fill="#f0e9fb" stroke="#d2c1e9" stroke-width="1.5" filter="url(#shadow)"/>
+    <text x="492" y="153" class="panel-title">GPTDecoderLayer k</text>
+    <text x="492" y="176" class="panel-subtitle">Repeated sequentially for k = 0 … 7</text>
+    <rect x="760" y="135" width="84" height="35" rx="17" fill="#7c4db0"/>
+    <text x="802" y="158" class="badge" style="fill:#ffffff">× 8</text>
+
+    <rect x="535" y="181" width="270" height="52" rx="13" class="node node-pale"/>
+    <text x="670" y="205" class="node-title">Input x</text>
+    <text x="670" y="224" class="node-small">(B, S, 512)</text>
+
+    <rect x="535" y="270" width="270" height="60" rx="14" class="node node-gray"/>
+    <text x="670" y="295" class="node-title">RMSNorm</text>
+    <text x="670" y="315" class="node-small">Pre-Norm for attention</text>
+
+    <rect x="525" y="365" width="290" height="105" rx="16" class="node node-green"/>
+    <text x="670" y="394" class="node-title">GQA + RoPE</text>
+    <text x="670" y="418" class="node-small">8 Query heads · 4 KV heads</text>
+    <text x="670" y="440" class="node-small">head_dim = 64 · causal SDPA</text>
+
+    <circle cx="670" cy="520" r="22" fill="#ffffff" stroke="#334155" stroke-width="2.5"/>
+    <text x="670" y="527" style="font-size:24px;text-anchor:middle;fill:#334155">+</text>
+
+    <rect x="535" y="580" width="270" height="60" rx="14" class="node node-gray"/>
+    <text x="670" y="605" class="node-title">RMSNorm</text>
+    <text x="670" y="625" class="node-small">post_attention_layernorm</text>
+
+    <rect x="525" y="675" width="290" height="105" rx="16" class="node node-light"/>
+    <text x="670" y="704" class="node-title">SwiGLU FFN</text>
+    <text x="670" y="728" class="node-small">gate / up: 512 → 1,376</text>
+    <text x="670" y="750" class="node-small">down: 1,376 → 512</text>
+
+    <circle cx="670" cy="830" r="22" fill="#ffffff" stroke="#334155" stroke-width="2.5"/>
+    <text x="670" y="837" style="font-size:24px;text-anchor:middle;fill:#334155">+</text>
+
+    <rect x="535" y="882" width="270" height="52" rx="13" class="node node-pale"/>
+    <text x="670" y="906" class="node-title">Output x'</text>
+    <text x="670" y="925" class="node-small">(B, S, 512)</text>
+
+    <rect x="507" y="981" width="326" height="105" rx="17" fill="#ffffff" stroke="#d7cce9"/>
+    <text x="670" y="1009" class="node-small">Pre-Norm residual form</text>
+    <text x="670" y="1036" class="node-title">x + Attn(RMSNorm(x))</text>
+    <text x="670" y="1062" class="node-title">x + FFN(RMSNorm(x))</text>
+
+    <rect x="525" y="1121" width="290" height="80" rx="15" fill="#fff8e8" stroke="#e8c878"/>
+    <text x="670" y="1148" class="node-small">Gradient checkpointing (training)</text>
+    <text x="670" y="1172" class="node-small">BF16/FP16 AMP · chunked loss</text>
+
+    <path class="flow" d="M670 233 V270"/>
+    <path class="flow" d="M670 330 V365"/>
+    <path class="flow" d="M670 470 V498"/>
+    <path class="flow" d="M670 542 V580"/>
+    <path class="flow" d="M670 640 V675"/>
+    <path class="flow" d="M670 780 V808"/>
+    <path class="flow" d="M670 852 V882"/>
+
+    <path class="residual" d="M535 207 H500 V520 H648"/>
+    <path class="residual" d="M670 542 H862 V830 H692"/>
+    <text x="493" y="368" class="tiny" transform="rotate(-90 493 368)">residual</text>
+    <text x="880" y="690" class="tiny" transform="rotate(90 880 690)">residual</text>
+  </g>
+
+  <!-- GQA detail -->
+  <g aria-label="Grouped query attention detail">
+    <rect x="900" y="116" width="680" height="1134" rx="28" fill="#eaf7ee" stroke="#bddcc8" stroke-width="1.5" filter="url(#shadow)"/>
+    <text x="928" y="153" class="panel-title">(a) Grouped Query Attention</text>
+    <text x="928" y="176" class="panel-subtitle">Q uses 8 heads; K and V use 4 heads. Each KV head is shared by 2 Q heads.</text>
+
+    <rect x="1085" y="194" width="310" height="50" rx="13" class="node node-pale"/>
+    <text x="1240" y="217" class="node-title">hidden_states x</text>
+    <text x="1240" y="235" class="node-small">(B, S, 512)</text>
+
+    <rect x="928" y="288" width="190" height="82" rx="15" class="node node-blue"/>
+    <text x="1023" y="316" class="node-title">q_proj</text>
+    <text x="1023" y="340" class="node-small">512 → 8 × 64</text>
+    <text x="1023" y="359" class="node-small">bias = false</text>
+
+    <rect x="1138" y="288" width="190" height="82" rx="15" class="node node-gray"/>
+    <text x="1233" y="316" class="node-title">k_proj</text>
+    <text x="1233" y="340" class="node-small">512 → 4 × 64</text>
+    <text x="1233" y="359" class="node-small">bias = false</text>
+
+    <rect x="1348" y="288" width="204" height="82" rx="15" class="node node-gray"/>
+    <text x="1450" y="316" class="node-title">v_proj</text>
+    <text x="1450" y="340" class="node-small">512 → 4 × 64</text>
+    <text x="1450" y="359" class="node-small">bias = false</text>
+
+    <rect x="956" y="400" width="134" height="34" rx="17" fill="#edf6fb" stroke="#aac9dc"/>
+    <text x="1023" y="422" class="badge">B × 8 × S × 64</text>
+    <rect x="1166" y="400" width="134" height="34" rx="17" fill="#f1f4f7" stroke="#cbd5e1"/>
+    <text x="1233" y="422" class="badge">B × 4 × S × 64</text>
+    <rect x="1383" y="400" width="134" height="34" rx="17" fill="#f1f4f7" stroke="#cbd5e1"/>
+    <text x="1450" y="422" class="badge">B × 4 × S × 64</text>
+
+    <rect x="956" y="466" width="134" height="48" rx="14" class="node node-yellow"/>
+    <text x="1023" y="486" class="node-title">RoPE</text>
+    <text x="1023" y="504" class="node-small">Q only</text>
+    <rect x="1166" y="466" width="134" height="48" rx="14" class="node node-yellow"/>
+    <text x="1233" y="486" class="node-title">RoPE</text>
+    <text x="1233" y="504" class="node-small">K only</text>
+    <rect x="1383" y="466" width="134" height="48" rx="14" class="node node-light"/>
+    <text x="1450" y="486" class="node-title">No RoPE</text>
+    <text x="1450" y="504" class="node-small">V unchanged</text>
+
+    <rect x="1098" y="548" width="446" height="78" rx="15" class="node node-green"/>
+    <text x="1321" y="575" class="node-title">KV Cache + repeat_kv</text>
+    <text x="1321" y="597" class="node-small">append past K and V · cache shape (B, 4, S_total, 64)</text>
+    <text x="1321" y="615" class="node-small">repeat both K and V from 4 heads → 8 heads (× 2 per group)</text>
+
+    <rect x="970" y="665" width="540" height="184" rx="18" fill="#ffffff" stroke="#83b894" stroke-width="1.8"/>
+    <text x="1240" y="697" class="node-title">Scaled Dot-Product Attention</text>
+    <text x="1240" y="726" class="node-text">scores = QKᵀ / √64 + causal mask</text>
+    <text x="1240" y="755" class="node-text">attention = Softmax(scores) · V</text>
+    <text x="1240" y="786" class="node-small">PyTorch SDPA / Flash Attention when available</text>
+    <rect x="1046" y="806" width="388" height="25" rx="12" fill="#eef8f1"/>
+    <text x="1240" y="823" class="badge">Future tokens masked · padding masked</text>
+
+    <rect x="1070" y="888" width="340" height="68" rx="15" class="node node-blue"/>
+    <text x="1240" y="916" class="node-title">Concat heads + o_proj</text>
+    <text x="1240" y="939" class="node-small">8 × 64 → 512 · bias = false</text>
+
+    <circle cx="1240" cy="1014" r="22" fill="#ffffff" stroke="#334155" stroke-width="2.5"/>
+    <text x="1240" y="1021" style="font-size:24px;text-anchor:middle;fill:#334155">+</text>
+    <rect x="930" y="993" width="175" height="42" rx="12" class="node node-pale"/>
+    <text x="1017" y="1019" class="node-small">residual x</text>
+
+    <rect x="1085" y="1064" width="310" height="50" rx="13" class="node node-pale"/>
+    <text x="1240" y="1087" class="node-title">attention output</text>
+    <text x="1240" y="1105" class="node-small">(B, S, 512) → next sublayer</text>
+
+    <rect x="956" y="1149" width="568" height="66" rx="15" fill="#fff8e8" stroke="#e8c878"/>
+    <text x="1240" y="1175" class="node-small">GQA reduces KV cache from 8 heads to 4 heads</text>
+    <text x="1240" y="1197" class="node-small">RoPE base = 500,000 · no positional embedding table</text>
+
+    <path class="flow" d="M1240 244 V264"/>
+    <path class="bus" d="M1023 264 H1450"/>
+    <path class="flow" d="M1023 264 V288"/>
+    <path class="flow" d="M1233 264 V288"/>
+    <path class="flow" d="M1450 264 V288"/>
+    <path class="flow" d="M1023 370 V400"/>
+    <path class="flow" d="M1233 370 V400"/>
+    <path class="flow" d="M1450 370 V400"/>
+    <path class="flow" d="M1023 434 V466"/>
+    <path class="flow" d="M1233 434 V466"/>
+    <path class="flow" d="M1450 434 V466"/>
+    <path class="flow" d="M1233 514 V548"/>
+    <path class="flow" d="M1450 514 V548"/>
+    <path class="flow" d="M1023 514 V626 H1070 V665"/>
+    <path class="flow" d="M1240 626 V665"/>
+    <path class="flow" d="M1240 849 V888"/>
+    <path class="flow" d="M1240 956 V992"/>
+    <path class="flow" d="M1105 1014 H1218"/>
+    <path class="flow" d="M1240 1036 V1064"/>
+  </g>
+
+  <!-- FFN detail -->
+  <g aria-label="SwiGLU feed-forward network detail">
+    <rect x="1610" y="116" width="550" height="1134" rx="28" fill="#f2f4f7" stroke="#d4dae3" stroke-width="1.5" filter="url(#shadow)"/>
+    <text x="1638" y="153" class="panel-title">(b) SwiGLU FFN</text>
+    <text x="1638" y="176" class="panel-subtitle">Three untied, bias-free projections</text>
+
+    <rect x="1728" y="194" width="310" height="50" rx="13" class="node node-pale"/>
+    <text x="1883" y="217" class="node-title">Input x</text>
+    <text x="1883" y="235" class="node-small">(B, S, 512)</text>
+
+    <rect x="1728" y="280" width="310" height="60" rx="14" class="node node-gray"/>
+    <text x="1883" y="305" class="node-title">RMSNorm</text>
+    <text x="1883" y="325" class="node-small">pre-normalization for FFN</text>
+
+    <rect x="1654" y="406" width="215" height="76" rx="15" class="node node-blue"/>
+    <text x="1761" y="434" class="node-title">gate_proj</text>
+    <text x="1761" y="457" class="node-small">512 → 1,376 · no bias</text>
+
+    <rect x="1900" y="406" width="215" height="76" rx="15" class="node node-blue"/>
+    <text x="2007" y="434" class="node-title">up_proj</text>
+    <text x="2007" y="457" class="node-small">512 → 1,376 · no bias</text>
+
+    <rect x="1654" y="520" width="215" height="54" rx="14" class="node node-yellow"/>
+    <text x="1761" y="545" class="node-title">SiLU</text>
+    <text x="1761" y="564" class="node-small">gate activation</text>
+
+    <circle cx="1883" cy="618" r="20" fill="#ffffff" stroke="#334155" stroke-width="2.5"/>
+    <text x="1883" y="625" style="font-size:24px;text-anchor:middle;fill:#334155">×</text>
+    <text x="1930" y="650" class="tiny">element-wise product</text>
+
+    <rect x="1718" y="682" width="330" height="72" rx="15" class="node node-blue"/>
+    <text x="1883" y="710" class="node-title">down_proj</text>
+    <text x="1883" y="733" class="node-small">1,376 → 512 · no bias</text>
+
+    <rect x="1728" y="790" width="310" height="54" rx="14" class="node node-pink"/>
+    <text x="1883" y="815" class="node-title">Dropout</text>
+    <text x="1883" y="834" class="node-small">p = 0.0 for this checkpoint</text>
+
+    <circle cx="1883" cy="884" r="22" fill="#ffffff" stroke="#334155" stroke-width="2.5"/>
+    <text x="1883" y="891" style="font-size:24px;text-anchor:middle;fill:#334155">+</text>
+
+    <rect x="1728" y="938" width="310" height="52" rx="13" class="node node-pale"/>
+    <text x="1883" y="962" class="node-title">FFN output</text>
+    <text x="1883" y="981" class="node-small">(B, S, 512)</text>
+
+    <rect x="1638" y="1038" width="494" height="102" rx="17" fill="#ffffff" stroke="#d4dae3"/>
+    <text x="1885" y="1068" class="node-small">SwiGLU(x) = down_proj(</text>
+    <text x="1885" y="1095" class="node-title">SiLU(gate_proj(x)) ⊙ up_proj(x)</text>
+    <text x="1885" y="1121" class="node-small">F = 1,376 ≈ 8D / 3, rounded for hardware</text>
+
+    <rect x="1638" y="1171" width="154" height="46" rx="13" fill="#fff8e8" stroke="#e8c878"/>
+    <text x="1715" y="1199" class="badge">params ≈ 2.11M</text>
+    <rect x="1808" y="1171" width="154" height="46" rx="13" fill="#fff8e8" stroke="#e8c878"/>
+    <text x="1885" y="1199" class="badge">3 linear layers</text>
+    <rect x="1978" y="1171" width="154" height="46" rx="13" fill="#fff8e8" stroke="#e8c878"/>
+    <text x="2055" y="1199" class="badge">no biases</text>
+
+    <path class="flow" d="M1883 244 V280"/>
+    <path class="flow" d="M1883 340 V382"/>
+    <path class="bus" d="M1761 382 H2007"/>
+    <path class="flow" d="M1761 382 V406"/>
+    <path class="flow" d="M2007 382 V406"/>
+    <path class="flow" d="M1761 482 V520"/>
+    <path class="flow" d="M1761 574 V593 H1863"/>
+    <path class="flow" d="M2007 482 V618 H1903"/>
+    <path class="flow" d="M1883 638 V682"/>
+    <path class="flow" d="M1883 754 V790"/>
+    <path class="flow" d="M1883 844 V862"/>
+    <path class="flow" d="M1883 906 V938"/>
+
+    <path class="residual" d="M2038 219 H2128 V884 H1905"/>
+    <text x="2140" y="566" class="tiny" transform="rotate(90 2140 566)">residual</text>
+  </g>
+
+  <g aria-label="Architecture notes">
+    <text x="65" y="1279" class="caption">Causal decoder: token i can attend only to tokens 0 … i. All attention and MLP projections are bias-free.</text>
+    <text x="1320" y="1279" class="caption">Embedding and LM Head are not tied. Final RMSNorm is applied after the 8th decoder block.</text>
+  </g>
+</svg>

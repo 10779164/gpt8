@@ -1,0 +1,53 @@
+# GPT Mini Instruction Fine-tuning Configuration
+# Usage:
+#   python train_sft.py --config configs/sft_mini.yaml
+#   torchrun --nproc_per_node=4 train_sft.py --config configs/sft_mini.yaml
+
+# ── 权重与分词器 ──
+pretrained_model_path: "output_mini/final_model"
+# null 表示直接使用 pretrained_model_path 中随模型保存的 tokenizer 文件。
+tokenizer_path: null
+
+# ── SFT 数据 ──
+train_data_path: "data/sft_train.jsonl"
+val_data_path: null
+
+# ── 序列与 batch ──
+max_seq_len: 2048
+batch_size: 2
+gradient_accumulation_steps: 8
+max_steps: 2000
+max_epochs: null
+
+# ── SFT 优化器 ──
+learning_rate: 2.0e-5
+min_learning_rate: 2.0e-6
+weight_decay: 0.1
+beta1: 0.9
+beta2: 0.95
+eps: 1.0e-8
+max_grad_norm: 1.0
+warmup_steps: 50
+lr_scheduler: "cosine"
+
+# ── 精度与显存 ──
+dtype: "bfloat16"
+compile_model: false
+gradient_checkpointing: true
+
+# ── 数据加载 ──
+num_workers: 2
+tokenizer_batch_size: 128
+
+# ── 输出与日志 ──
+output_dir: "output_sft"
+save_steps: 500
+save_total_limit: 3
+eval_steps: 100
+log_steps: 10
+logging_dir: "logs_sft"
+use_wandb: false
+wandb_project: "gpt-sft"
+wandb_run_name: null
+
+seed: 42
