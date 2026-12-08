@@ -166,6 +166,9 @@ class TrainConfig:
     
     log_steps: int = 10
     """每 N 次参数更新打印一次训练日志。"""
+
+    num_workers: int = 2
+    """DataLoader 数据加载进程数。CPU 核数充足时可提高到 4-8。"""
     
     logging_dir: str = "logs"
     """TensorBoard 日志目录。"""
@@ -274,6 +277,17 @@ class Trainer:
       - 梯度累积
       - 训练中断恢复
     """
+
+    training_name = "GPT Pre-training"
+    TOKENIZER_FILENAMES = {
+        "added_tokens.json",
+        "merges.txt",
+        "special_tokens_map.json",
+        "tokenizer.json",
+        "tokenizer.model",
+        "tokenizer_config.json",
+        "vocab.json",
+    }
 
     def __init__(self, config: TrainConfig):
         self.config = config
@@ -461,14 +475,15 @@ class Trainer:
             world_size=self.world_size,
         )
 
+        train_workers = max(0, self.config.num_workers)
         self.train_loader = DataLoader(
             self.train_dataset,
             batch_size=self.config.batch_size,
             shuffle=False,       # IterableDataset 由内部按分片流式读取
-            num_workers=2,
+            num_workers=train_workers,
             pin_memory=True,     # 锁页内存加速 CPU→GPU 传输
             drop_last=True,      # 丢弃最后不完整的 batch
-            persistent_workers=True,
+            persistent_workers=train_workers > 0,
         )
 
         # 验证集 (可选)
@@ -490,13 +505,15 @@ class Trainer:
                 rank=self.rank,
                 world_size=self.world_size,
             )
+            val_workers = max(0, min(1, self.config.num_workers))
             self.val_loader = DataLoader(
                 val_dataset,
                 batch_size=self.config.batch_size,
                 shuffle=False,
-                num_workers=1,
+                num_workers=val_workers,
                 pin_memory=True,
                 drop_last=True,
+                persistent_workers=val_workers > 0,
             )
 
         if self.is_master:
@@ -607,7 +624,7 @@ class Trainer:
         """
         if self.is_master:
             print("=" * 70)
-            print("  GPT Pre-training")
+            print(f"  {self.training_name}")
             print("=" * 70)
             # 保存训练配置到输出目录
             config_save_path = os.path.join(self.config.output_dir, "train_config.json")
@@ -732,6 +749,9 @@ class Trainer:
         """
         input_ids = batch["input_ids"].to(self.device)
         labels = batch["labels"].to(self.device)
+        attention_mask = batch.get("attention_mask")
+        if attention_mask is not None:
+            attention_mask = attention_mask.to(self.device)
 
         # 判断本次 micro-step 是否完成一个梯度累积窗口。
         is_update_step = (
@@ -748,7 +768,12 @@ class Trainer:
 
         with maybe_no_sync:
             with self.amp_ctx:
-                outputs = self.model(input_ids=input_ids, labels=labels, return_logits=False)
+                outputs = self.model(
+                    input_ids=input_ids,
+                    attention_mask=attention_mask,
+                    labels=labels,
+                    return_logits=False,
+                )
                 # 将 loss 除以累积步数，确保梯度量级正确
                 loss = outputs.loss / self.config.gradient_accumulation_steps
 
@@ -762,8 +787,12 @@ class Trainer:
         else:
             self._accumulated_loss = self._accumulated_loss + outputs.loss.detach()
 
-        # 统计已处理的 token 数
-        self.tokens_processed += input_ids.numel() * self.world_size
+        # 统计真实训练 token；SFT 的右侧 padding 不应计入吞吐量。
+        if attention_mask is not None:
+            local_tokens = attention_mask.sum().item()
+        else:
+            local_tokens = input_ids.numel()
+        self.tokens_processed += int(local_tokens) * self.world_size
 
         if not is_update_step:
             return None, False
@@ -808,10 +837,18 @@ class Trainer:
         for num_batches, batch in enumerate(self.val_loader, start=1):
             input_ids = batch["input_ids"].to(self.device)
             labels = batch["labels"].to(self.device)
+            attention_mask = batch.get("attention_mask")
+            if attention_mask is not None:
+                attention_mask = attention_mask.to(self.device)
             valid_tokens = (labels[..., 1:] != -100).sum().to(torch.float64)
 
             with self.amp_ctx:
-                outputs = self.model(input_ids=input_ids, labels=labels, return_logits=False)
+                outputs = self.model(
+                    input_ids=input_ids,
+                    attention_mask=attention_mask,
+                    labels=labels,
+                    return_logits=False,
+                )
 
             total_loss += outputs.loss.detach().to(torch.float64) * valid_tokens
             total_valid_tokens += valid_tokens
@@ -969,14 +1006,9 @@ class Trainer:
         # 保存模型权重 + config
         self.raw_model.save_pretrained(final_dir)
 
-        # 复制分词器文件到模型目录
-        tokenizer_dir = self.config.tokenizer_path
-        if os.path.isdir(tokenizer_dir):
-            for fname in os.listdir(tokenizer_dir):
-                src = os.path.join(tokenizer_dir, fname)
-                dst = os.path.join(final_dir, fname)
-                if os.path.isfile(src):
-                    shutil.copy2(src, dst)
+        # 仅复制分词器文件。tokenizer_path 可能直接指向模型目录，不能把其中的
+        # config.json 或 model.safetensors 覆盖到刚训练完成的模型上。
+        self._copy_tokenizer_files(self.config.tokenizer_path, final_dir)
 
         # 生成 README (Model Card)
         self._save_model_card(final_dir)
@@ -986,6 +1018,17 @@ class Trainer:
         for f in sorted(os.listdir(final_dir)):
             size = os.path.getsize(os.path.join(final_dir, f))
             print(f"  - {f} ({size:,} bytes)")
+
+    @classmethod
+    def _copy_tokenizer_files(cls, tokenizer_dir: str, output_dir: str):
+        """把已知的 tokenizer 文件复制到最终模型目录。"""
+        if not os.path.isdir(tokenizer_dir):
+            return
+
+        for fname in sorted(cls.TOKENIZER_FILENAMES):
+            src = os.path.join(tokenizer_dir, fname)
+            if os.path.isfile(src):
+                shutil.copy2(src, os.path.join(output_dir, fname))
 
     def _save_model_card(self, output_dir: str):
         """生成模型卡片 (Model Card README.md)。"""

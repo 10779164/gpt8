@@ -501,6 +501,225 @@ class StreamingTextDataset(IterableDataset):
 
 
 # ══════════════════════════════════════════════════════════════════════════════
+# 流式指令微调数据集 (SFT)
+# ══════════════════════════════════════════════════════════════════════════════
+
+class StreamingInstructionDataset(IterableDataset):
+    """流式读取指令微调 JSONL，并只对 assistant 回复计算 loss。
+
+    支持三种逐行格式:
+
+    1. Alpaca 风格::
+
+        {"instruction": "...", "input": "...", "output": "..."}
+
+    2. 显式 prompt/response::
+
+        {"prompt": "用户：...\\n助手：", "response": "..."}
+
+    3. 多轮消息 (messages 或 conversations 字段)::
+
+        {"messages": [{"role": "user", "content": "..."},
+                      {"role": "assistant", "content": "..."}]}
+
+    多轮数据也支持常见的 conversations 字段。每一轮 assistant 回复都会
+    生成一个训练样本；该轮之前的 user/assistant 轮次会写入 prompt。
+    """
+
+    def __init__(
+        self,
+        file_paths: Union[str, List[str]],
+        tokenizer,
+        max_seq_len: int = 2048,
+        batch_size: int = 128,
+        rank: int = 0,
+        world_size: int = 1,
+    ):
+        if isinstance(file_paths, str):
+            file_paths = [file_paths]
+        if max_seq_len < 3:
+            raise ValueError("SFT max_seq_len 至少需要为 3")
+
+        for fp in file_paths:
+            if not os.path.exists(fp):
+                raise FileNotFoundError(f"SFT data file not found: '{fp}'")
+
+        if tokenizer.eos_token_id is None:
+            raise ValueError("Tokenizer 缺少 EOS token，无法构造 SFT 标签")
+        if tokenizer.pad_token_id is None:
+            raise ValueError("Tokenizer 缺少 PAD token，无法执行固定长度 padding")
+
+        self.file_paths = file_paths
+        self.tokenizer = tokenizer
+        self.max_seq_len = max_seq_len
+        self.batch_size = batch_size
+        self.rank = rank
+        self.world_size = world_size
+
+    @staticmethod
+    def _render_messages(messages) -> List[Tuple[str, str]]:
+        """把多轮消息展开为逐轮 (prompt, response) 训练样本。"""
+        if not isinstance(messages, list) or len(messages) < 2:
+            return []
+
+        normalized = []
+        for message in messages:
+            if not isinstance(message, dict):
+                return []
+            role = str(message.get("role", "")).strip().lower()
+            content = str(message.get("content", "")).strip()
+            if role not in {"user", "assistant"} or not content:
+                return []
+            normalized.append((role, content))
+
+        examples = []
+        history = []
+        for role, content in normalized:
+            if role == "user":
+                history.append(f"用户：{content}")
+                continue
+
+            prompt = "\n".join(history)
+            if prompt:
+                prompt += "\n"
+            prompt += "助手："
+            examples.append((prompt, content))
+            history.append(f"助手：{content}")
+        return examples
+
+    @classmethod
+    def _parse_record(cls, record: dict) -> List[Tuple[str, str]]:
+        """从一条 JSON 记录中提取一个或多个 (prompt, response)。"""
+        if not isinstance(record, dict):
+            return []
+
+        prompt = record.get("prompt")
+        response = record.get("response")
+        if isinstance(prompt, str) and isinstance(response, str):
+            prompt = prompt.strip()
+            response = response.strip()
+            if prompt and response:
+                return [(prompt, response)]
+
+        instruction = record.get("instruction")
+        output = record.get("output")
+        if isinstance(instruction, str) and isinstance(output, str):
+            instruction = instruction.strip()
+            output = output.strip()
+            if instruction and output:
+                prompt = f"用户：{instruction}"
+                input_text = record.get("input", "")
+                if isinstance(input_text, str) and input_text.strip():
+                    prompt += f"\n{input_text.strip()}"
+                prompt += "\n助手："
+                return [(prompt, output)]
+
+        messages = record.get("messages")
+        if messages is None:
+            messages = record.get("conversations")
+        return cls._render_messages(messages)
+
+    def _iter_examples(
+        self, shard_id: int, num_shards: int
+    ) -> Iterator[List[Tuple[str, str]]]:
+        """按 rank/worker 分片，批量返回待分词样本。"""
+        batch: List[Tuple[str, str]] = []
+        line_idx = 0
+
+        for filepath in self.file_paths:
+            with open(filepath, "r", encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+
+                    if line_idx % num_shards != shard_id:
+                        line_idx += 1
+                        continue
+                    line_idx += 1
+
+                    try:
+                        record = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+
+                    for example in self._parse_record(record):
+                        batch.append(example)
+                        if len(batch) >= self.batch_size:
+                            yield batch
+                            batch = []
+
+        if batch:
+            yield batch
+
+    def __iter__(self) -> Iterator[Dict[str, torch.Tensor]]:
+        """产出固定长度 input_ids、labels 和 attention_mask。"""
+        worker_info = torch.utils.data.get_worker_info()
+        if worker_info is not None:
+            num_workers = worker_info.num_workers
+            worker_id = worker_info.id
+        else:
+            num_workers = 1
+            worker_id = 0
+
+        num_shards = self.world_size * num_workers
+        shard_id = self.rank * num_workers + worker_id
+        eos_id = self.tokenizer.eos_token_id
+        pad_id = self.tokenizer.pad_token_id
+
+        for examples in self._iter_examples(shard_id, num_shards):
+            prompts = [prompt for prompt, _ in examples]
+            responses = [response for _, response in examples]
+
+            if hasattr(self.tokenizer, "batch_encode"):
+                prompt_batch = self.tokenizer.batch_encode(
+                    prompts, add_special_tokens=False
+                )["input_ids"]
+                response_batch = self.tokenizer.batch_encode(
+                    responses, add_special_tokens=False
+                )["input_ids"]
+            else:
+                prompt_batch = [
+                    self.tokenizer.encode(prompt, add_special_tokens=False)
+                    for prompt in prompts
+                ]
+                response_batch = [
+                    self.tokenizer.encode(response, add_special_tokens=False)
+                    for response in responses
+                ]
+
+            for prompt_ids, response_ids in zip(prompt_batch, response_batch):
+                answer_ids = list(response_ids) + [eos_id]
+
+                # 回复过长时保留开头并确保结尾仍有 EOS；prompt 从左侧截断，
+                # 优先保留最靠近当前问题的上下文。
+                if len(answer_ids) >= self.max_seq_len:
+                    answer_ids = answer_ids[: self.max_seq_len - 1] + [eos_id]
+
+                prompt_budget = self.max_seq_len - len(answer_ids)
+                if prompt_budget <= 0:
+                    continue
+                prompt_ids = list(prompt_ids)[-prompt_budget:]
+                if not prompt_ids:
+                    continue
+
+                sequence = prompt_ids + answer_ids
+                labels = [-100] * len(prompt_ids) + answer_ids
+                attention_mask = [1] * len(sequence)
+                padding = self.max_seq_len - len(sequence)
+
+                sequence.extend([pad_id] * padding)
+                labels.extend([-100] * padding)
+                attention_mask.extend([0] * padding)
+
+                yield {
+                    "input_ids": torch.tensor(sequence, dtype=torch.long),
+                    "labels": torch.tensor(labels, dtype=torch.long),
+                    "attention_mask": torch.tensor(attention_mask, dtype=torch.long),
+                }
+
+
+# ══════════════════════════════════════════════════════════════════════════════
 # DataLoader 工厂函数
 # ══════════════════════════════════════════════════════════════════════════════
 

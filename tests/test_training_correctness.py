@@ -10,9 +10,10 @@ from tokenizers.models import WordLevel
 from tokenizers.pre_tokenizers import Whitespace
 from tokenizers.processors import TemplateProcessing
 
-from data.dataset import StreamingTextDataset
+from data.dataset import StreamingInstructionDataset, StreamingTextDataset
 from model.model import GPTConfig, GPTForCausalLM, RMSNorm
 from tokenizer.tokenizer import GPTTokenizer
+from train import Trainer
 
 
 def make_tiny_model() -> GPTForCausalLM:
@@ -47,6 +48,20 @@ class FakeTokenizer:
         return {
             "input_ids": [token_ids[text] for text in texts],
             "attention_mask": [[1] * 4 for _ in texts],
+        }
+
+
+class FakeInstructionTokenizer:
+    eos_token_id = 1
+    pad_token_id = 2
+
+    def __init__(self, token_ids):
+        self.token_ids = token_ids
+
+    def batch_encode(self, texts, add_special_tokens=False):
+        return {
+            "input_ids": [self.token_ids[text] for text in texts],
+            "attention_mask": [[1] * len(self.token_ids[text]) for text in texts],
         }
 
 
@@ -92,6 +107,24 @@ class TrainingCorrectnessTest(unittest.TestCase):
         y = norm(x)
         self.assertEqual(y.dtype, torch.bfloat16)
         self.assertEqual(y.shape, x.shape)
+
+    def test_final_model_copy_does_not_overwrite_model_files(self):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tokenizer_dir = os.path.join(tmp_dir, "tokenizer_source")
+            output_dir = os.path.join(tmp_dir, "final_model")
+            os.makedirs(tokenizer_dir)
+            os.makedirs(output_dir)
+
+            for name in ["tokenizer.json", "tokenizer_config.json", "config.json", "model.safetensors"]:
+                with open(os.path.join(tokenizer_dir, name), "w", encoding="utf-8") as f:
+                    f.write(name)
+
+            Trainer._copy_tokenizer_files(tokenizer_dir, output_dir)
+
+            self.assertTrue(os.path.exists(os.path.join(output_dir, "tokenizer.json")))
+            self.assertTrue(os.path.exists(os.path.join(output_dir, "tokenizer_config.json")))
+            self.assertFalse(os.path.exists(os.path.join(output_dir, "config.json")))
+            self.assertFalse(os.path.exists(os.path.join(output_dir, "model.safetensors")))
 
     def test_streaming_dataset_returns_unshifted_labels(self):
         with tempfile.TemporaryDirectory() as tmp_dir:
@@ -147,6 +180,123 @@ class TrainingCorrectnessTest(unittest.TestCase):
 
         self.assertEqual(plain_ids, [4])
         self.assertEqual(wrapped_ids, [0, 4, 1])
+
+    def test_instruction_dataset_masks_prompt_and_padding(self):
+        prompt = "用户：问题\n助手："
+        tokenizer = FakeInstructionTokenizer(
+            {
+                prompt: [4, 5, 6, 7],
+                "答案": [8, 9],
+            }
+        )
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            data_path = os.path.join(tmp_dir, "sft.jsonl")
+            with open(data_path, "w", encoding="utf-8") as f:
+                f.write(
+                    json.dumps(
+                        {
+                            "instruction": "问题",
+                            "output": "答案",
+                        },
+                        ensure_ascii=False,
+                    )
+                    + "\n"
+                )
+
+            dataset = StreamingInstructionDataset(
+                data_path,
+                tokenizer,
+                max_seq_len=9,
+            )
+            samples = list(dataset)
+
+        self.assertEqual(len(samples), 1)
+        sample = samples[0]
+        self.assertEqual(sample["input_ids"].tolist(), [4, 5, 6, 7, 8, 9, 1, 2, 2])
+        self.assertEqual(sample["labels"].tolist(), [-100, -100, -100, -100, 8, 9, 1, -100, -100])
+        self.assertEqual(sample["attention_mask"].tolist(), [1, 1, 1, 1, 1, 1, 1, 0, 0])
+
+    def test_instruction_dataset_supervises_each_assistant_turn(self):
+        first_prompt = "用户：你好\n助手："
+        second_prompt = "用户：你好\n助手：你好\n用户：名字\n助手："
+        tokenizer = FakeInstructionTokenizer(
+            {
+                first_prompt: [10, 11],
+                second_prompt: [10, 11, 12, 13, 14],
+                "你好": [20],
+                "Alice": [20, 21],
+            }
+        )
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            data_path = os.path.join(tmp_dir, "sft.jsonl")
+            with open(data_path, "w", encoding="utf-8") as f:
+                f.write(
+                    json.dumps(
+                        {
+                            "messages": [
+                                {"role": "user", "content": "你好"},
+                                {"role": "assistant", "content": "你好"},
+                                {"role": "user", "content": "名字"},
+                                {"role": "assistant", "content": "Alice"},
+                            ]
+                        },
+                        ensure_ascii=False,
+                    )
+                    + "\n"
+                )
+
+            dataset = StreamingInstructionDataset(
+                data_path,
+                tokenizer,
+                max_seq_len=6,
+            )
+            samples = list(dataset)
+
+        self.assertEqual(len(samples), 2)
+        self.assertEqual(samples[0]["input_ids"].tolist(), [10, 11, 20, 1, 2, 2])
+        self.assertEqual(samples[0]["labels"].tolist(), [-100, -100, 20, 1, -100, -100])
+        self.assertEqual(samples[1]["input_ids"].tolist(), [12, 13, 14, 20, 21, 1])
+        self.assertEqual(samples[1]["labels"].tolist(), [-100, -100, -100, 20, 21, 1])
+
+    def test_instruction_dataset_supports_conversations_field(self):
+        prompt = "用户：你好\n助手："
+        tokenizer = FakeInstructionTokenizer(
+            {
+                prompt: [4, 5],
+                "你好": [6, 7],
+            }
+        )
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            data_path = os.path.join(tmp_dir, "sft.jsonl")
+            with open(data_path, "w", encoding="utf-8") as f:
+                f.write(
+                    json.dumps(
+                        {
+                            "conversations": [
+                                {"role": "user", "content": "你好"},
+                                {"role": "assistant", "content": "你好"},
+                            ]
+                        },
+                        ensure_ascii=False,
+                    )
+                    + "\n"
+                )
+
+            dataset = StreamingInstructionDataset(
+                data_path,
+                tokenizer,
+                max_seq_len=5,
+            )
+            samples = list(dataset)
+
+        self.assertEqual(len(samples), 1)
+        sample = samples[0]
+        self.assertEqual(sample["input_ids"].tolist(), [4, 5, 6, 7, 1])
+        self.assertEqual(sample["labels"].tolist(), [-100, -100, 6, 7, 1])
+        self.assertEqual(sample["attention_mask"].tolist(), [1, 1, 1, 1, 1])
 
 
 if __name__ == "__main__":

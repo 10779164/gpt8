@@ -1,6 +1,7 @@
-# GPT — 大语言模型预训练框架
+# GPT — 大语言模型预训练与指令微调框架
 
-> 基于 PyTorch 从零构建的 Decoder-Only Transformer 大语言模型预训练框架。  
+> 基于 PyTorch 从零构建的 Decoder-Only Transformer 大语言模型预训练与 SFT 框架。
+>
 > 采用 LLaMA 系常用的 RMSNorm、RoPE、SwiGLU 和 GQA；模型权重使用
 > HuggingFace 风格的配置与权重文件，但模型类本身不是
 > `transformers.PreTrainedModel`。
@@ -49,6 +50,13 @@ flowchart LR
 Embedding、`N` 个 `GPTDecoderLayer` 和 Final RMSNorm 组成。每一层使用
 Pre-RMSNorm、GQA、RoPE 和 SwiGLU。
 
+![GPT-8 Mini Dense Decoder 架构图](assets/model_architecture.png)
+
+> 图中参数对应当前 Mini checkpoint：`V=32000`、`D=512`、`F=1376`、
+> `N=8`、`H_q=8`、`H_kv=4`、`D_head=64`、`S_max=2048`。
+> 可编辑的矢量源文件见
+> [model_architecture.svg](assets/model_architecture.svg)。
+
 #### 整体结构
 
 ```mermaid
@@ -85,27 +93,116 @@ flowchart TB
     HIDDEN --> MODE
 ```
 
-Mini 配置的实际结构参数如下：
+#### 架构图参数详解
 
-| 参数 | 符号 | Mini 实际值 | 说明 |
-|---|---:|---:|---|
-| 词表大小 | `V` | `32,000` | BPE 词表，包含特殊 token |
-| 隐藏维度 | `D` | `512` | `hidden_size` |
-| 前馈中间维度 | `F` | `1,376` | `intermediate_size`，不是 `4D` |
-| Decoder Block 数 | `N` | `8` | `num_hidden_layers` |
-| Query 头数 | `H_q` | `8` | `num_attention_heads` |
-| KV 头数 | `H_kv` | `4` | `num_key_value_heads` |
-| 单头维度 | `D_head` | `64` | `D / H_q = 512 / 8` |
-| GQA 分组大小 | `H_q / H_kv` | `2` | 每 2 个 Q 头共享 1 组 K/V |
-| 上下文长度 | `S_max` | `2,048` | `max_position_embeddings` |
-| RoPE base | `rope_theta` | `500,000` | 采用 split-half 旋转 |
-| Dropout | `p` | `0.0` | Attention 和 MLP Dropout 均为 0 |
-| 权重共享 | `tie_word_embeddings` | `false` | Embedding 与 LM Head 独立 |
-| 总参数量 | - | `55,976,448` | 按当前 `bias=False` 结构计算 |
+以下内容逐项对应架构图中的符号、节点和参数值。
 
-图中统一维度含义：`B` 为 micro-batch size，`S` 为当前输入序列长度，`D` 为
-`hidden_size`，`F` 为 `intermediate_size`，`V` 为词表大小，`H_q` 为 Query
-头数，`H_kv` 为 Key/Value 头数，`D_head = D / H_q`。
+##### 1. 符号与张量维度
+
+| 符号 | 含义 | 图中或当前设定 | 说明 |
+|---|---|---:|---|
+| `B` | Batch size | 训练配置为 `4` | 架构本身不固定 `B`；图中保留符号，预训练配置使用 micro-batch `4` |
+| `S` | 当前输入序列长度 | `1 ≤ S ≤ 2,048` | Prefill 阶段通常等于 prompt 长度；Decode 阶段通常为 `1` |
+| `S_total` | KV Cache 中的总位置数 | `S_past + S` | 历史缓存长度加上当前输入长度 |
+| `S_max` | 最大训练上下文长度 | `2,048` | 对应 `max_position_embeddings` |
+| `k` | Decoder Layer 索引 | `0 … 7` | 共 `8` 层，依次堆叠 |
+| `V` | 词表大小 | `32,000` | Byte-level BPE 词表，包含特殊 token |
+| `D` | Token 与隐藏状态维度 | `512` | 对应 `hidden_size` 或 `d_model` |
+| `F` | SwiGLU 中间维度 | `1,376` | 对应 `intermediate_size`，不是 `4D` |
+| `H_q` | Query 头数 | `8` | 对应 `num_attention_heads` |
+| `H_kv` | Key/Value 头数 | `4` | 对应 `num_key_value_heads` |
+| `D_head` | 单个注意力头维度 | `64` | `D / H_q = 512 / 8 = 64` |
+| `p` | Dropout 概率 | `0.0` | Attention Dropout 和 MLP Dropout 均为 `0.0` |
+
+##### 2. 模型超参数
+
+| 参数 | 代码字段或节点 | 当前值 | 作用与解释 |
+|---|---|---:|---|
+| 词表大小 | `vocab_size`, `V` | `32,000` | 决定 Token Embedding 和 LM Head 的输出宽度 |
+| 隐藏维度 | `hidden_size`, `D` | `512` | Transformer 内部所有 hidden states 的主维度 |
+| FFN 中间维度 | `intermediate_size`, `F` | `1,376` | SwiGLU 的 `gate_proj` 与 `up_proj` 输出维度，约等于 `8D / 3` |
+| Decoder Block 数 | `num_hidden_layers`, `N` | `8` | 连续堆叠 `GPTDecoderLayer 0` 到 `GPTDecoderLayer 7` |
+| Query 头数 | `num_attention_heads`, `H_q` | `8` | 每个 token 生成 `8` 组 Query 表示 |
+| KV 头数 | `num_key_value_heads`, `H_kv` | `4` | 只为 `4` 组 Key/Value 保存缓存，降低推理显存 |
+| GQA 分组大小 | `H_q / H_kv` | `2` | 每 `2` 个 Query Head 共享同一组 Key/Value Head |
+| 单头维度 | `head_dim`, `D_head` | `64` | `8 × 64 = 512 = D`，将隐藏维度拆分为多个注意力头 |
+| 最大上下文长度 | `max_position_embeddings`, `S_max` | `2,048` | 训练时允许的最大 token 序列长度 |
+| RoPE 频率基数 | `rope_theta` | `500,000` | 控制旋转位置编码的频率分布，不引入可学习的位置向量 |
+| RMSNorm epsilon | `rms_norm_eps`, `eps` | `1e-5` | 防止均方根计算除零，提升数值稳定性 |
+| Attention Dropout | `attention_dropout` | `0.0` | 当前 checkpoint 不随机丢弃注意力权重 |
+| Hidden Dropout | `hidden_dropout`, `p` | `0.0` | 当前 checkpoint 的 MLP 输出不执行有效 Dropout |
+| 线性层偏置 | `bias` | `false` | Q/K/V/O、gate/up/down 和 LM Head 全部没有 bias |
+| 输入输出权重共享 | `tie_word_embeddings` | `false` | Token Embedding 与 LM Head 是两组独立参数 |
+| 总参数量 | `num_params` | `55,976,448` | 按上述结构和 `bias=False` 精确计算 |
+
+##### 3. 各组件参数
+
+| 图中组件 | 实际实现或计算 | 输出 Shape | 参数与说明 |
+|---|---|---:|---|
+| Byte-level BPE Tokenizer | `Tokenizer Encoder` | `(B, S)` | 不属于模型权重；将文本转换为 `input_ids` |
+| Token Embedding | `nn.Embedding(V, D)` | `(B, S, 512)` | `32,000 × 512 = 16,384,000` 个参数 |
+| Transformer Layer 堆叠 | `GPTDecoderLayer × 8` | `(B, S, 512)` | 每层包含一次 GQA 子层和一次 SwiGLU 子层 |
+| Pre-RMSNorm + 残差连接 | `x + Attn(RMSNorm(x))`，再执行 `x + FFN(RMSNorm(x))` | `(B, S, 512)` | 两个子层均先归一化再计算，并通过 residual 将输入加回输出 |
+| Q Projection | `Linear(D, H_q × D_head, bias=False)` | `(B, 8, S, 64)` | `512 × 512 = 262,144` 个参数 |
+| K Projection | `Linear(D, H_kv × D_head, bias=False)` | `(B, 4, S, 64)` | `512 × 256 = 131,072` 个参数 |
+| V Projection | `Linear(D, H_kv × D_head, bias=False)` | `(B, 4, S, 64)` | `512 × 256 = 131,072` 个参数 |
+| RoPE | 对 Q、K 应用旋转位置编码 | 不改变 Shape | `RoPE base = 500,000`；没有位置 Embedding 表，`cos/sin` 缓存没有可学习参数 |
+| KV Cache | 缓存历史 K、V | `(B, 4, S_total, 64)` | K 和 V 分别缓存 `4` 个 Head，推理时避免重复计算历史 token |
+| `repeat_kv` | 将 K、V 从 `4` 个 Head 扩展到 `8` 个 Head | `(B, 8, S_total, 64)` | 每个 KV Head 复制 `2` 次；该操作本身没有可学习参数 |
+| Scaled Dot-Product Attention | `QK^T / √64 + causal mask`，再 Softmax | `(B, 8, S, 64)` | `√64 = 8`；因果掩码保证 token `i` 只能关注 `0 … i` |
+| Attention 内核 | PyTorch SDPA | 不改变 Shape | 可用时选择 Flash Attention 或 Memory-Efficient Attention，否则回退到手动注意力 |
+| O Projection | `Linear(H_q × D_head, D, bias=False)` | `(B, S, 512)` | `512 × 512 = 262,144` 个参数，将多头输出合并回 `D` |
+| Gate Projection | `Linear(D, F, bias=False)` | `(B, S, 1,376)` | `512 × 1,376 = 704,512` 个参数 |
+| Up Projection | `Linear(D, F, bias=False)` | `(B, S, 1,376)` | `512 × 1,376 = 704,512` 个参数 |
+| SiLU | `SiLU(gate_proj(x))` | `(B, S, 1,376)` | `SiLU(z) = z × sigmoid(z)` |
+| 逐元素相乘 | `SiLU(gate) ⊙ up` | `(B, S, 1,376)` | 对两个 `1,376` 维向量逐元素相乘 |
+| Down Projection | `Linear(F, D, bias=False)` | `(B, S, 512)` | `1,376 × 512 = 704,512` 个参数 |
+| Dropout | `nn.Dropout(p)` | `(B, S, 512)` | 当前 Mini checkpoint 中 `p = 0.0` |
+| Final RMSNorm | `RMSNorm(D)` | `(B, S, 512)` | `512` 个可学习缩放参数；在最后一层之后执行 |
+| LM Head | `Linear(D, V, bias=False)` | `(B, S, 32,000)` | `512 × 32,000 = 16,384,000` 个参数，与 Embedding 不共享 |
+| Training Loss | Causal Shift + Cross-Entropy | Scalar | 使用 `hidden[:, :-1]` 预测 `labels[:, 1:]`，可启用分块 CE |
+| Generation | Sampling + Tokenizer Decode | `(B, S_new)` | 推理阶段对 logits 采样，再由 Tokenizer 将 token IDs 解码为文本 |
+
+##### 4. 参数量核算
+
+单个 Decoder Block 的参数构成：
+
+| 参数块 | 单层计算式 | 单层参数量 |
+|---|---|---:|
+| Q、K、V、O | `512×512 + 512×256 + 512×256 + 512×512` | `786,432` |
+| SwiGLU FFN | `512×1,376 + 512×1,376 + 1,376×512` | `2,113,536` |
+| 两个 RMSNorm | `512 + 512` | `1,024` |
+| 单个 Decoder Block 合计 | Attention + FFN + RMSNorm | `2,900,992` |
+
+完整模型参数构成：
+
+| 模型部分 | 计算式 | 参数量 |
+|---|---|---:|
+| Token Embedding | `V × D = 32,000 × 512` | `16,384,000` |
+| 8 个 Decoder Block | `N × 2,900,992 = 8 × 2,900,992` | `23,207,936` |
+| Final RMSNorm | `D = 512` | `512` |
+| LM Head | `D × V = 512 × 32,000` | `16,384,000` |
+| 总参数量 | Embedding + Decoder Blocks + Final Norm + LM Head | `55,976,448` |
+
+可概括为：
+
+```text
+P = 2VD + D + N × (2D² + 2D × H_kv × D_head + 3DF + 2D)
+  = 55,976,448
+```
+
+其中 `2VD` 是独立的 Token Embedding 与 LM Head，`2D` 是每层的两个 RMSNorm，
+最后的单独 `D` 是 Final RMSNorm。所有线性层均使用 `bias=False`，因此没有额外偏置参数。
+
+##### 5. 训练与推理路径
+
+| 图中路径 | 当前实现 | 说明 |
+|---|---|---|
+| `BF16/FP16 AMP` | 默认 BF16 | FP16 时使用 `GradScaler`，BF16 通常不需要梯度缩放 |
+| `Gradient checkpointing` | 训练配置默认开启 | 不保存全部中间激活，反向传播时重算，以训练时间换显存 |
+| `Train: causal shift + chunked CE` | `_chunked_cross_entropy()` | 分块执行 LM Head 和 Cross-Entropy，避免一次性分配完整的 `(B, S, V)` logits |
+| `Inference: sample → tokenizer decode` | `generate()` + Tokenizer Decoder | Prefill 一次输入 prompt，后续 Decode 只输入最新 token 并复用 KV Cache |
+| `causal SDPA` | `scaled_dot_product_attention` | 无 padding 时使用 `is_causal=True`；有 padding 时组合 causal mask 与 padding mask |
 
 #### Decoder Block
 
@@ -381,10 +478,11 @@ gpt8/
 │   └── tokenizer.py            # 分词器封装 (GPTTokenizer)
 ├── data/
 │   ├── __init__.py
-│   └── dataset.py              # 流式原始文本数据集 (StreamingTextDataset) & 预留 .bin 逻辑
+│   └── dataset.py              # 流式预训练文本与 SFT 指令数据集
 ├── configs/
 │   ├── pretrain.yaml           # 标准训练配置
-│   └── pretrain_mini.yaml      # Mini 配置 (调试用)
+│   ├── pretrain_mini.yaml      # Mini 预训练配置
+│   └── sft_mini.yaml           # Mini 指令微调配置
 ├── scripts/
 │   ├── prepare_data.py         # 数据预处理脚本
 │   ├── export_hf.py            # HuggingFace 格式导出
@@ -393,6 +491,7 @@ gpt8/
 ├── tests/
 │   └── test_training_correctness.py  # loss / shift / norm / dataset 回归测试
 ├── train.py                    # 主训练脚本 (Trainer / TrainConfig)
+├── train_sft.py                # 指令微调脚本 (SFTTrainer / SFTConfig)
 ├── generate.py                 # 文本生成脚本
 ├── requirements.txt            # 依赖
 └── README.md
@@ -473,7 +572,79 @@ torchrun --nproc_per_node=4 train.py --config configs/pretrain.yaml
 python train.py --config configs/pretrain.yaml --resume output/checkpoints/step_10000
 ```
 
-### 4. 文本生成
+### 4. 指令微调 (SFT)
+
+`train_sft.py` 从预训练生成的 `final_model` 加载权重，并复用同一套 DDP、
+BF16/FP16 AMP、梯度累积、梯度裁剪、Cosine LR、checkpoint 和最终模型导出逻辑。
+
+```bash
+# 单 GPU
+python train_sft.py --config configs/sft_mini.yaml
+
+# 多 GPU DDP
+torchrun --nproc_per_node=4 train_sft.py --config configs/sft_mini.yaml
+
+# 显式指定基座模型和 SFT 数据
+python train_sft.py \
+    --config configs/sft_mini.yaml \
+    --pretrained_model_path output_mini/final_model \
+    --tokenizer_path tokenizer_output \
+    --train_data_path data/sft_train.jsonl
+```
+
+`gpu-01` 上对应现有 56M 基座和 SFT 语料时可直接运行：
+
+```bash
+cd /root/gpt8
+source /root/venv/gpt6-gxr/bin/activate
+
+python train_sft.py \
+    --config configs/sft_mini.yaml \
+    --pretrained_model_path /data/models/gpt8 \
+    --tokenizer_path /data/models/gpt8 \
+    --train_data_path /data/dataset/sft_t2t_mini.jsonl \
+    --output_dir output_sft
+```
+
+SFT 训练数据为逐行 JSONL，支持以下三种格式。`instruction/input/output` 和
+`prompt/response` 是单轮格式；`messages` 或常见的 `conversations` 字段支持
+多轮，每一轮 assistant 回复都会分别作为一个训练样本，并保留该轮之前的上下文：
+
+```json
+{"instruction":"把下面的话翻译成英文","input":"今天天气很好。","output":"The weather is nice today."}
+{"prompt":"用户：中国的首都是哪里？\n助手：","response":"北京。"}
+{"messages":[{"role":"user","content":"我叫小李。"},{"role":"assistant","content":"你好，小李。"},{"role":"user","content":"我叫什么？"},{"role":"assistant","content":"你叫小李。"}]}
+{"conversations":[{"role":"user","content":"你好"},{"role":"assistant","content":"你好，请问有什么可以帮你？"}]}
+```
+
+数据模板与 `scripts/chat_interactive.py`、`scripts/evaluate_chat.py` 保持一致：
+`用户：...\n助手：...`。训练样本格式为：
+
+```text
+prompt_ids = tokenizer.encode("用户：问题\n助手：", add_special_tokens=False)
+answer_ids = tokenizer.encode("回答", add_special_tokens=False) + [EOS]
+
+input_ids      = prompt_ids + answer_ids + padding
+labels         = [-100] * len(prompt_ids) + answer_ids + [-100] * padding
+attention_mask = [1] * (len(prompt_ids) + len(answer_ids)) + [0] * padding
+```
+
+因此 user 输入和 padding 不参与 loss，assistant 回复及结尾 EOS 参与训练。
+模型内部仍执行一次标准 causal shift，数据层不会再左移 labels。默认建议从
+`learning_rate: 2.0e-5` 开始；小数据集可适当降低，避免基座模型遗忘。
+
+训练完成后检查 `output_sft/final_model`，可以直接用同一套交互脚本测试：
+
+```bash
+python scripts/chat_interactive.py \
+    --model_path output_sft/final_model \
+    --device cuda \
+    --max_new_tokens 128 \
+    --temperature 0 \
+    --repetition_penalty 1.05
+```
+
+### 5. 文本生成
 
 ```bash
 # 单次生成
@@ -483,7 +654,7 @@ python generate.py --model_path output/final_model --prompt "从前有一座山"
 python generate.py --model_path output/final_model --interactive
 ```
 
-### 5. 对话能力评测
+### 6. 对话能力评测
 
 当前 checkpoint 是**预训练基座模型**，没有经过 SFT 或偏好对齐，也没有官方
 chat template。`scripts/evaluate_chat.py` 使用与预训练文本相近的纯文本格式
@@ -590,7 +761,7 @@ python generate.py \
 - 默认角色边界截断会避免模型伪造的下一轮对话进入历史；使用 `/raw` 后，
   这些内容会保留，只适合诊断模型原始续写行为，不适合继续做正常多轮测试。
 
-### 6. 导出 HuggingFace 格式
+### 7. 导出 HuggingFace 格式
 
 ```bash
 python scripts/export_hf.py \
@@ -599,7 +770,7 @@ python scripts/export_hf.py \
     --model_name "GPT-1.1B"
 ```
 
-### 7. 通过 vLLM 部署
+### 8. 通过 vLLM 部署
 
 预训练产物不能直接 `vllm serve output/final_model`。vLLM 只加载已注册的
 模型架构，而当前 `config.json` 使用项目自定义的 `model_type: "gpt"` 和
